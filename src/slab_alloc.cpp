@@ -5,6 +5,7 @@
 #include "compat_shield.h"
 #include "cpu_features.h"
 #include "hook_util.h"
+#include "os_tune.h"
 #include "x64_len_dec.h"
 #include "mimalloc.h"
 #include <atomic>
@@ -19,6 +20,7 @@ constexpr size_t kMaxMimallocBytes = 16ULL * 1024 * 1024;
 constexpr uint32_t kStatFlushMask  = 63u;
 
 SlabBinding g_binding{};
+size_t g_max_alloc_bytes = kMaxMimallocBytes;
 alignas(128) std::atomic<HANDLE> g_crt_heap{nullptr};
 alignas(128) std::atomic<bool>   g_accept_new{false};
 alignas(128) std::atomic<bool>   g_initialized{false};
@@ -112,7 +114,7 @@ SIZE_T NTAPI DetourRtlSizeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
 LPVOID WINAPI DetourHeapAlloc(HANDLE hHeap, DWORD dwFlags, SIZE_T dwBytes) {
     constexpr DWORD kAllowedFlags = HEAP_ZERO_MEMORY | HEAP_NO_SERIALIZE;
     if (g_accept_new.load(std::memory_order_relaxed) &&
-        dwBytes <= kMaxMimallocBytes &&
+        dwBytes <= g_max_alloc_bytes &&
         (dwFlags & ~kAllowedFlags) == 0 &&
         hHeap == GetHostCrtHeap() && hHeap != nullptr) {
         size_t req = AlignReq16(dwBytes);
@@ -230,6 +232,14 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     } init_guard;
 
     g_binding = binding;
+    g_max_alloc_bytes = (binding.max_alloc_bytes > 0 && binding.max_alloc_bytes <= kMaxMimallocBytes)
+        ? binding.max_alloc_bytes : kMaxMimallocBytes;
+
+    if (!binding.allow_under_wine && eng::os::IsWineEnvironment()) {
+        AppendLog(log_path, "[mimalloc] Wine/Proton detected - auto-disabled to prevent ntdll!Rtl*Heap thunk crash");
+        return false;
+    }
+
     const uintptr_t host_base = binding.host_base;
     if (!host_base || !binding.rva_iat_heap_alloc || !binding.rva_iat_heap_free ||
         !binding.rva_iat_heap_realloc || !binding.rva_iat_heap_size) {
@@ -342,7 +352,9 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
 bool InitSlabAllocatorAutoIat(uintptr_t host_base,
                               const char* host_name,
                               const char* log_tag,
-                              const char* log_path) {
+                              const char* log_path,
+                              size_t max_alloc_bytes,
+                              bool allow_under_wine) {
     if (!host_base) {
         host_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     }
@@ -371,6 +383,8 @@ bool InitSlabAllocatorAutoIat(uintptr_t host_base,
     b.rva_iat_heap_free    = resolve_heap_rva("HeapFree");
     b.rva_iat_heap_realloc = resolve_heap_rva("HeapReAlloc");
     b.rva_iat_heap_size    = resolve_heap_rva("HeapSize");
+    b.max_alloc_bytes      = max_alloc_bytes;
+    b.allow_under_wine     = allow_under_wine;
     if (!b.rva_iat_heap_alloc || !b.rva_iat_heap_free ||
         !b.rva_iat_heap_realloc || !b.rva_iat_heap_size) {
         AppendLog(log_path, "[mimalloc] AutoIat failed to resolve KERNEL32 Heap* IAT slots");

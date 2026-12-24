@@ -27,6 +27,62 @@ using FnVirtualAlloc2 = PVOID(WINAPI*)(
     MEM_EXTENDED_PARAMETER* ExtendedParameters,
     ULONG ParameterCount);
 
+struct CfgCallTargetInfoLocal {
+    ULONG_PTR Offset;
+    ULONG_PTR Flags;
+};
+constexpr ULONG_PTR kCfgCallTargetValidFlag = 0x00000001u;
+
+using FnSetProcessValidCallTargets = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    PVOID VirtualAddress,
+    SIZE_T RegionSize,
+    ULONG NumberOfOffsets,
+    CfgCallTargetInfoLocal* OffsetInformation);
+using FnGetProcessMitigationPolicy = BOOL(WINAPI*)(
+    HANDLE hProcess,
+    int MitigationPolicy,
+    PVOID lpBuffer,
+    SIZE_T dwLength);
+
+std::atomic<int>             g_cfg_api_state{0};
+FnSetProcessValidCallTargets g_pSetProcessValidCallTargets = nullptr;
+bool                         g_process_cfg_enabled         = false;
+
+void EnsureCfgApisResolved() noexcept {
+    if (g_cfg_api_state.load(std::memory_order_acquire) == 2) return;
+    int exp = 0;
+    if (g_cfg_api_state.compare_exchange_strong(exp, 1, std::memory_order_acq_rel)) {
+        HMODULE kb = GetModuleHandleW(L"kernelbase.dll");
+        HMODULE k32 = GetModuleHandleW(L"kernel32.dll");
+        if (kb) {
+            g_pSetProcessValidCallTargets = reinterpret_cast<FnSetProcessValidCallTargets>(
+                GetProcAddress(kb, "SetProcessValidCallTargets"));
+        }
+        FnGetProcessMitigationPolicy pGetMit = nullptr;
+        if (k32) {
+            pGetMit = reinterpret_cast<FnGetProcessMitigationPolicy>(
+                GetProcAddress(k32, "GetProcessMitigationPolicy"));
+        }
+        if (!pGetMit && kb) {
+            pGetMit = reinterpret_cast<FnGetProcessMitigationPolicy>(
+                GetProcAddress(kb, "GetProcessMitigationPolicy"));
+        }
+        if (pGetMit && g_pSetProcessValidCallTargets) {
+            // ProcessControlFlowGuardPolicy == 7; bit 0 == EnableControlFlowGuard.
+            DWORD policy_flags = 0u;
+            if (pGetMit(GetCurrentProcess(), 7, &policy_flags, sizeof(policy_flags)) != FALSE) {
+                g_process_cfg_enabled = ((policy_flags & 1u) != 0u);
+            }
+        }
+        g_cfg_api_state.store(2, std::memory_order_release);
+    } else {
+        while (g_cfg_api_state.load(std::memory_order_acquire) != 2) {
+            YieldProcessor();
+        }
+    }
+}
+
 std::atomic<int>         g_unwind_fn_state{0};
 GrowableFunctionTableApi g_unwind_api{};
 
@@ -353,7 +409,72 @@ bool FlushCodeView(const WxDualMap& region, size_t offset, size_t bytes) noexcep
     if (!region.rx_base || region.size == 0u || offset >= region.size) return false;
     const size_t max_len = region.size - offset;
     const size_t len = (bytes == 0u || bytes > max_len) ? max_len : bytes;
-    return FlushInstructionCache(GetCurrentProcess(), region.rx_base + offset, len) != FALSE;
+    const bool ok = FlushInstructionCache(GetCurrentProcess(), region.rx_base + offset, len) != FALSE;
+    if (ok && IsProcessCfgEnabled()) {
+        (void)RegisterCfgValidCallTarget(region.rx_base + offset, region.size);
+    }
+    return ok;
+}
+
+bool IsProcessCfgEnabled() noexcept {
+    EnsureCfgApisResolved();
+    return g_process_cfg_enabled;
+}
+
+bool RegisterCfgValidCallTargetsRange(void* base_addr,
+                                      size_t region_size,
+                                      const size_t* offsets,
+                                      size_t count) noexcept {
+    EnsureCfgApisResolved();
+    if (!g_process_cfg_enabled || !g_pSetProcessValidCallTargets) return true;
+    if (!base_addr || !offsets || count == 0u) return false;
+
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(base_addr, &mbi, sizeof(mbi)) == 0u || !mbi.AllocationBase) {
+        return false;
+    }
+    const uintptr_t alloc_base = reinterpret_cast<uintptr_t>(mbi.AllocationBase);
+    const uintptr_t req_base   = reinterpret_cast<uintptr_t>(base_addr);
+    const size_t    eff_region = (region_size != 0u)
+        ? region_size
+        : (static_cast<size_t>(reinterpret_cast<uintptr_t>(mbi.BaseAddress) - alloc_base) + mbi.RegionSize);
+
+    constexpr size_t kBatchCap = 64u;
+    CfgCallTargetInfoLocal batch[kBatchCap]{};
+    bool all_ok = true;
+    size_t idx = 0u;
+    while (idx < count) {
+        size_t n = 0u;
+        while (idx < count && n < kBatchCap) {
+            const uintptr_t tgt = req_base + offsets[idx++];
+            if (tgt < alloc_base) continue;
+            const uintptr_t off = (tgt - alloc_base) & ~static_cast<uintptr_t>(0xFu);
+            if (off < eff_region) {
+                batch[n].Offset = static_cast<ULONG_PTR>(off);
+                batch[n].Flags  = kCfgCallTargetValidFlag;
+                ++n;
+            }
+        }
+        if (n > 0u) {
+            if (g_pSetProcessValidCallTargets(
+                    GetCurrentProcess(),
+                    mbi.AllocationBase,
+                    eff_region,
+                    static_cast<ULONG>(n),
+                    batch) == FALSE) {
+                all_ok = false;
+            }
+        }
+    }
+    return all_ok;
+}
+
+bool RegisterCfgValidCallTarget(void* target_addr, size_t region_size) noexcept {
+    EnsureCfgApisResolved();
+    if (!g_process_cfg_enabled || !g_pSetProcessValidCallTargets) return true;
+    if (!target_addr) return false;
+    const size_t zero_off = 0u;
+    return RegisterCfgValidCallTargetsRange(target_addr, region_size, &zero_off, 1u);
 }
 
 const GrowableFunctionTableApi& GetGrowableFunctionTableApi() noexcept {

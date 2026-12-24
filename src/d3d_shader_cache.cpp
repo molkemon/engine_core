@@ -31,6 +31,7 @@ constexpr size_t   kMaxShaderMacros    = 2048u;
 constexpr size_t   kRamCacheMaxEntries = 512u;
 constexpr size_t   kRamCacheMaxBytes   = 32u * 1024u * 1024u;
 constexpr size_t   kAsyncSpoolMaxDepth = 512u;
+constexpr uint64_t kMaxPackFileBytes   = 128ULL * 1024ULL * 1024ULL;
 
 #pragma pack(push, 1)
 struct DiskBlobHeader {
@@ -82,8 +83,10 @@ std::atomic<uint64_t>        g_corrupt_evicts{0};
 std::atomic<uint64_t>        g_bytes_saved{0};
 std::atomic<uint32_t>        g_async_pending{0};
 
-SRWLOCK                      g_ram_cache_lock = SRWLOCK_INIT;
-SRWLOCK                      g_spool_lock     = SRWLOCK_INIT;
+SRWLOCK                      g_ram_cache_lock  = SRWLOCK_INIT;
+SRWLOCK                      g_spool_lock      = SRWLOCK_INIT;
+SRWLOCK                      g_pack_lock       = SRWLOCK_INIT;
+SRWLOCK                      g_pack_write_lock = SRWLOCK_INIT;
 
 struct ShaderKeyHash {
     size_t operator()(const ShaderCacheKey& k) const noexcept {
@@ -103,11 +106,57 @@ struct RamCacheState {
     size_t                                                           total_bytes = 0u;
 };
 
+struct PackEntry {
+    uint64_t payload_off   = 0u;
+    uint32_t payload_bytes = 0u;
+    uint32_t payload_crc32 = 0u;
+};
+
+struct PackIndexState {
+    HANDLE                                                       h_file      = INVALID_HANDLE_VALUE;
+    HANDLE                                                       h_map       = nullptr;
+    const uint8_t*                                               view        = nullptr;
+    size_t                                                       mapped_size = 0u;
+    std::unordered_map<ShaderCacheKey, PackEntry, ShaderKeyHash> index;
+};
+
 // Immortal singleton via 3-state atomic init avoids shutdown UAF and MSVC _Init_thread_header TLS locks.
 std::atomic<int>                              g_ram_cache_state{0};
 RamCacheState*                                g_ram_cache_ptr = nullptr;
 std::atomic<int>                              g_spool_slot_state{0};
 std::shared_ptr<eng::save::AsyncCommitSpool>* g_spool_slot_ptr = nullptr;
+std::atomic<int>                              g_pack_state_init{0};
+PackIndexState*                               g_pack_state_ptr = nullptr;
+
+PackIndexState& GetPackState() noexcept {
+    if (g_pack_state_init.load(std::memory_order_acquire) != 2) {
+        for (;;) {
+            int st = g_pack_state_init.load(std::memory_order_acquire);
+            if (st == 2) break;
+            if (st == 1) {
+                YieldProcessor();
+                SwitchToThread();
+                continue;
+            }
+            if (g_pack_state_init.compare_exchange_strong(st, 1, std::memory_order_acq_rel)) {
+                g_pack_state_ptr = new PackIndexState();
+                g_pack_state_init.store(2, std::memory_order_release);
+                break;
+            }
+        }
+    }
+    return *g_pack_state_ptr;
+}
+
+bool SafeCopyMappedBytes(const void* src, void* dst, size_t len) noexcept {
+    if (!src || !dst || len == 0u) return false;
+    __try {
+        std::memcpy(dst, src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
 
 RamCacheState& GetRamCache() noexcept {
     if (g_ram_cache_state.load(std::memory_order_acquire) != 2) {
@@ -387,6 +436,189 @@ bool BuildBlobPathW(const wchar_t* dir, const ShaderCacheKey& key, wchar_t* out,
     return (n > 0) && (static_cast<size_t>(n) < cap);
 }
 
+bool BuildPackPathW(const wchar_t* dir, wchar_t* out, size_t cap) noexcept {
+    wchar_t norm[kCacheDirCap]{};
+    if (!NormalizeCacheDirW(dir, norm, _countof(norm))) return false;
+    const size_t norm_len = std::wcslen(norm);
+    const wchar_t* sep = (norm_len > 0u && norm[norm_len - 1u] == L'\\') ? L"" : L"\\";
+    const int n = _snwprintf_s(out, cap, _TRUNCATE, L"%s%sshader_pack.bin", norm, sep);
+    return (n > 0) && (static_cast<size_t>(n) < cap);
+}
+
+void ClosePackIndexLocked(PackIndexState& st, bool terminating) noexcept {
+    st.index.clear();
+    if (!terminating) {
+        if (st.view) {
+            UnmapViewOfFile(st.view);
+        }
+        if (st.h_map) {
+            CloseHandle(st.h_map);
+        }
+        if (st.h_file != INVALID_HANDLE_VALUE) {
+            CloseHandle(st.h_file);
+        }
+    }
+    st.view        = nullptr;
+    st.h_map       = nullptr;
+    st.h_file      = INVALID_HANDLE_VALUE;
+    st.mapped_size = 0u;
+}
+
+void LoadPackIndexFromDir(const wchar_t* norm_dir) {
+    AcquireSRWLockExclusive(&g_pack_lock);
+    PackIndexState& st = GetPackState();
+    ClosePackIndexLocked(st, false);
+
+    wchar_t pack_path[kBlobPathCap]{};
+    if (!BuildPackPathW(norm_dir, pack_path, _countof(pack_path))) {
+        ReleaseSRWLockExclusive(&g_pack_lock);
+        return;
+    }
+
+    HANDLE hFile = CreateFileW(
+        pack_path, GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (hFile == INVALID_HANDLE_VALUE) {
+        ReleaseSRWLockExclusive(&g_pack_lock);
+        return;
+    }
+
+    LARGE_INTEGER fsz{};
+    if (!GetFileSizeEx(hFile, &fsz) || fsz.QuadPart <= static_cast<LONGLONG>(sizeof(DiskBlobHeader)) ||
+        static_cast<uint64_t>(fsz.QuadPart) > kMaxPackFileBytes) {
+        CloseHandle(hFile);
+        ReleaseSRWLockExclusive(&g_pack_lock);
+        return;
+    }
+
+    HANDLE hMap = CreateFileMappingW(hFile, nullptr, PAGE_READONLY, 0, 0, nullptr);
+    if (!hMap) {
+        CloseHandle(hFile);
+        ReleaseSRWLockExclusive(&g_pack_lock);
+        return;
+    }
+
+    const auto* view = static_cast<const uint8_t*>(MapViewOfFile(hMap, FILE_MAP_READ, 0, 0, 0));
+    if (!view) {
+        CloseHandle(hMap);
+        CloseHandle(hFile);
+        ReleaseSRWLockExclusive(&g_pack_lock);
+        return;
+    }
+
+    const size_t mapped_sz = static_cast<size_t>(fsz.QuadPart);
+    st.h_file      = hFile;
+    st.h_map       = hMap;
+    st.view        = view;
+    st.mapped_size = mapped_sz;
+
+    size_t off = 0u;
+    while (off + sizeof(DiskBlobHeader) <= mapped_sz) {
+        DiskBlobHeader hdr{};
+        if (!SafeCopyMappedBytes(view + off, &hdr, sizeof(hdr))) break;
+        if (hdr.magic != kShaderCacheMagic || hdr.version != kShaderCacheVersion ||
+            hdr.payload_bytes == 0u || hdr.payload_bytes > kMaxCachedBlobBytes) {
+            break;
+        }
+        const size_t payload_off = off + sizeof(DiskBlobHeader);
+        if (static_cast<size_t>(hdr.payload_bytes) > mapped_sz - payload_off) {
+            break;
+        }
+        st.index[ShaderCacheKey{hdr.h1, hdr.h2}] =
+            PackEntry{static_cast<uint64_t>(payload_off), hdr.payload_bytes, hdr.payload_crc32};
+        off = payload_off + static_cast<size_t>(hdr.payload_bytes);
+    }
+
+    ReleaseSRWLockExclusive(&g_pack_lock);
+}
+
+bool PackCacheLookup(const ShaderCacheKey& key, std::vector<uint8_t>& out_bytes) {
+    out_bytes.clear();
+    if (g_pack_state_init.load(std::memory_order_acquire) != 2) return false;
+
+    AcquireSRWLockShared(&g_pack_lock);
+    const PackIndexState& st = GetPackState();
+    if (!st.view || st.index.empty()) {
+        ReleaseSRWLockShared(&g_pack_lock);
+        return false;
+    }
+    const auto it = st.index.find(key);
+    if (it == st.index.end()) {
+        ReleaseSRWLockShared(&g_pack_lock);
+        return false;
+    }
+    const PackEntry entry = it->second;
+    if (entry.payload_bytes == 0u ||
+        entry.payload_off + static_cast<uint64_t>(entry.payload_bytes) > static_cast<uint64_t>(st.mapped_size)) {
+        ReleaseSRWLockShared(&g_pack_lock);
+        return false;
+    }
+
+    out_bytes.resize(entry.payload_bytes);
+    const bool copy_ok = SafeCopyMappedBytes(st.view + entry.payload_off, out_bytes.data(), entry.payload_bytes);
+    ReleaseSRWLockShared(&g_pack_lock);
+
+    if (!copy_ok || sig_engine::Crc32(out_bytes.data(), out_bytes.size()) != entry.payload_crc32) {
+        out_bytes.clear();
+        g_corrupt_evicts.fetch_add(1u, std::memory_order_relaxed);
+        return false;
+    }
+    return true;
+}
+
+bool AppendShaderToPackFile(const wchar_t* cache_dir,
+                            const ShaderCacheKey& key,
+                            const void* data,
+                            size_t size) {
+    if (!cache_dir || !cache_dir[0] || !data || size == 0u || size > kMaxCachedBlobBytes) {
+        return false;
+    }
+    if (eng::os::IsDllShutdownInProgress()) return false;
+
+    wchar_t pack_path[kBlobPathCap]{};
+    if (!BuildPackPathW(cache_dir, pack_path, _countof(pack_path))) return false;
+
+    DiskBlobHeader hdr{};
+    hdr.magic         = kShaderCacheMagic;
+    hdr.version       = kShaderCacheVersion;
+    hdr.h1            = key.h1;
+    hdr.h2            = key.h2;
+    hdr.payload_bytes = static_cast<uint32_t>(size);
+    hdr.payload_crc32 = sig_engine::Crc32(data, size);
+
+    const size_t total = sizeof(hdr) + size;
+    std::vector<uint8_t> rec(total);
+    std::memcpy(rec.data(), &hdr, sizeof(hdr));
+    std::memcpy(rec.data() + sizeof(hdr), data, size);
+
+    AcquireSRWLockExclusive(&g_pack_write_lock);
+    HANDLE h = CreateFileW(
+        pack_path, FILE_APPEND_DATA | SYNCHRONIZE,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) {
+        ReleaseSRWLockExclusive(&g_pack_write_lock);
+        return false;
+    }
+
+    LARGE_INTEGER fsz{};
+    bool ok = false;
+    if (GetFileSizeEx(h, &fsz) && fsz.QuadPart >= 0 &&
+        static_cast<uint64_t>(fsz.QuadPart) + static_cast<uint64_t>(total) <= kMaxPackFileBytes) {
+        DWORD written = 0u;
+        ok = (WriteFile(h, rec.data(), static_cast<DWORD>(total), &written, nullptr) != FALSE) &&
+             (written == static_cast<DWORD>(total));
+    }
+    CloseHandle(h);
+    ReleaseSRWLockExclusive(&g_pack_write_lock);
+
+    if (ok) {
+        g_bytes_saved.fetch_add(static_cast<uint64_t>(size), std::memory_order_relaxed);
+    }
+    return ok;
+}
+
 bool VerifyCacheDirWritableW(const wchar_t* norm_dir) {
     if (!norm_dir || !norm_dir[0]) return false;
     const size_t dir_len = std::wcslen(norm_dir);
@@ -512,7 +744,10 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
     std::vector<uint8_t> cached;
     bool hit = RamCacheLookup(key, cached);
     if (!hit) {
-        if (LoadCachedShaderBlob(local_cache_dir, key, cached) && !cached.empty()) {
+        if (PackCacheLookup(key, cached) && !cached.empty()) {
+            RamCacheInsert(key, cached.data(), cached.size());
+            hit = true;
+        } else if (LoadCachedShaderBlob(local_cache_dir, key, cached) && !cached.empty()) {
             RamCacheInsert(key, cached.data(), cached.size());
             hit = true;
         }
@@ -541,7 +776,9 @@ HRESULT WINAPI DetourD3DCompile(LPCVOID pSrcData,
         const SIZE_T sz = (*ppCode)->lpVtbl->GetBufferSize(*ppCode);
         if (ptr && sz > 0u && sz <= kMaxCachedBlobBytes) {
             RamCacheInsert(key, ptr, static_cast<size_t>(sz));
-            EnqueueAsyncShaderBlobWrite(local_cache_dir, key, ptr, static_cast<size_t>(sz));
+            if (!AppendShaderToPackFile(local_cache_dir, key, ptr, static_cast<size_t>(sz))) {
+                EnqueueAsyncShaderBlobWrite(local_cache_dir, key, ptr, static_cast<size_t>(sz));
+            }
         }
     }
     return hr;
@@ -697,6 +934,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
             const uint64_t prev_salt = g_compiler_salt.exchange(salt, std::memory_order_acq_rel);
             if (dir_changed || prev_salt != salt) {
                 RamCacheClear();
+                LoadPackIndexFromDir(norm_dir);
             }
             g_d3d_create_blob.store(pCreateBlob, std::memory_order_release);
             (void)GetOrCreateSpool();
@@ -781,6 +1019,7 @@ bool InitD3DShaderCache(const ShaderCacheConfig& cfg) {
     }
 
     (void)GetOrCreateSpool();
+    LoadPackIndexFromDir(norm_dir);
     init_guard.committed = true;
     g_active.store(true, std::memory_order_release);
     g_init_state.store(2, std::memory_order_release);
@@ -807,6 +1046,11 @@ void ShutdownD3DShaderCache() {
     }
     if (!terminating) {
         RamCacheClear();
+    }
+    if (g_pack_state_init.load(std::memory_order_acquire) == 2) {
+        AcquireSRWLockExclusive(&g_pack_lock);
+        ClosePackIndexLocked(GetPackState(), terminating);
+        ReleaseSRWLockExclusive(&g_pack_lock);
     }
 }
 

@@ -7,6 +7,7 @@
 
 #include "crash_dump.h"
 #include "async_log.h"
+#include "compat_shield.h"
 
 #include <atomic>
 #include <cstdio>
@@ -43,11 +44,16 @@ LPTOP_LEVEL_EXCEPTION_FILTER      g_prev_filter   = nullptr;
 HMODULE                           g_dbghelp_mod   = nullptr;
 std::atomic<FnMiniDumpWriteDump>  g_pMiniDumpWriteDump{nullptr};
 
-wchar_t  g_dump_dir[kDirCap]{};
-wchar_t  g_file_prefix[kPrefixCap]{};
-char     g_log_path[kLogCap]{};
-uint32_t g_minidump_type  = 0u;
-bool     g_chain_previous = true;
+wchar_t   g_dump_dir[kDirCap]{};
+wchar_t   g_file_prefix[kPrefixCap]{};
+char      g_log_path[kLogCap]{};
+char      g_plugin_label[128]{};
+uint32_t  g_minidump_type      = 0u;
+uint32_t  g_max_retained_dumps = 5u;
+uintptr_t g_host_base          = 0u;
+uintptr_t g_self_base          = 0u;
+bool      g_chain_previous     = true;
+bool      g_write_triage_txt   = true;
 
 struct CrashContext {
     DWORD               crash_tid = 0u;
@@ -176,11 +182,266 @@ bool ResolveDumpDirW(const wchar_t* requested, wchar_t* out, size_t cap) noexcep
     return false;
 }
 
+const char* ExceptionCodeName(DWORD code) noexcept {
+    switch (code) {
+        case EXCEPTION_ACCESS_VIOLATION:         return "EXCEPTION_ACCESS_VIOLATION";
+        case EXCEPTION_ARRAY_BOUNDS_EXCEEDED:    return "EXCEPTION_ARRAY_BOUNDS_EXCEEDED";
+        case EXCEPTION_DATATYPE_MISALIGNMENT:    return "EXCEPTION_DATATYPE_MISALIGNMENT";
+        case EXCEPTION_FLT_DIVIDE_BY_ZERO:       return "EXCEPTION_FLT_DIVIDE_BY_ZERO";
+        case EXCEPTION_ILLEGAL_INSTRUCTION:      return "EXCEPTION_ILLEGAL_INSTRUCTION";
+        case EXCEPTION_IN_PAGE_ERROR:            return "EXCEPTION_IN_PAGE_ERROR";
+        case EXCEPTION_INT_DIVIDE_BY_ZERO:       return "EXCEPTION_INT_DIVIDE_BY_ZERO";
+        case EXCEPTION_PRIV_INSTRUCTION:         return "EXCEPTION_PRIV_INSTRUCTION";
+        case EXCEPTION_STACK_OVERFLOW:           return "EXCEPTION_STACK_OVERFLOW";
+        case 0xC0000409u:                        return "STATUS_STACK_BUFFER_OVERRUN";
+        case 0xC0000374u:                        return "STATUS_HEAP_CORRUPTION";
+        default:                                 return "UNKNOWN_EXCEPTION";
+    }
+}
+
+bool ResolveModuleAndRvaSafe(uintptr_t addr, char* out_mod, size_t out_cap, uintptr_t& out_rva, HMODULE* out_hmod = nullptr) noexcept {
+    if (out_mod && out_cap > 0u) out_mod[0] = '\0';
+    out_rva = 0u;
+    if (out_hmod) *out_hmod = nullptr;
+    if (!addr) return false;
+    HMODULE hMod = nullptr;
+    if (!GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            reinterpret_cast<LPCWSTR>(addr), &hMod) || !hMod) {
+        return false;
+    }
+    if (out_hmod) *out_hmod = hMod;
+    out_rva = addr - reinterpret_cast<uintptr_t>(hMod);
+    wchar_t wpath[512]{};
+    const DWORD n = GetModuleFileNameW(hMod, wpath, static_cast<DWORD>(_countof(wpath)));
+    if (n > 0u && n < _countof(wpath) && out_mod && out_cap > 0u) {
+        const wchar_t* base_w = wcsrchr(wpath, L'\\');
+        base_w = base_w ? (base_w + 1) : wpath;
+        WideCharToMultiByte(CP_UTF8, 0, base_w, -1, out_mod, static_cast<int>(out_cap), nullptr, nullptr);
+        out_mod[out_cap - 1u] = '\0';
+    }
+    return true;
+}
+
+bool SafeReadPtr(uintptr_t addr, uintptr_t& out_val) noexcept {
+    out_val = 0u;
+    if (!addr || (addr & 0x7u) != 0u) return false;
+    __try {
+        out_val = *reinterpret_cast<const uintptr_t*>(addr);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        return false;
+    }
+}
+
+void PruneOldDumpsNoAlloc() noexcept {
+    if (g_max_retained_dumps == 0u || !g_dump_dir[0] || !g_file_prefix[0]) return;
+    const size_t dir_len = std::wcslen(g_dump_dir);
+    const wchar_t* sep = (dir_len > 0u && g_dump_dir[dir_len - 1u] == L'\\') ? L"" : L"\\";
+    wchar_t pattern[kPathCap]{};
+    const int pn = _snwprintf_s(pattern, _countof(pattern), _TRUNCATE,
+                                L"%s%s%s_*.dmp", g_dump_dir, sep, g_file_prefix);
+    if (pn <= 0 || static_cast<size_t>(pn) >= _countof(pattern)) return;
+
+    struct DumpEntry {
+        wchar_t  name[MAX_PATH];
+        uint64_t mtime;
+    };
+    static constexpr size_t kMaxScan = 64u;
+    DumpEntry entries[kMaxScan]{};
+    size_t count = 0u;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW(pattern, &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0u) continue;
+        if (count < kMaxScan) {
+            wcsncpy_s(entries[count].name, MAX_PATH, fd.cFileName, _TRUNCATE);
+            entries[count].mtime =
+                (static_cast<uint64_t>(fd.ftLastWriteTime.dwHighDateTime) << 32) |
+                static_cast<uint64_t>(fd.ftLastWriteTime.dwLowDateTime);
+            ++count;
+        }
+    } while (FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+
+    const size_t keep_before_new = (g_max_retained_dumps > 0u) ? static_cast<size_t>(g_max_retained_dumps - 1u) : 0u;
+    if (count <= keep_before_new) return;
+
+    // Insertion sort ascending by mtime (oldest first).
+    for (size_t i = 1u; i < count; ++i) {
+        DumpEntry key = entries[i];
+        size_t j = i;
+        while (j > 0u && entries[j - 1u].mtime > key.mtime) {
+            entries[j] = entries[j - 1u];
+            --j;
+        }
+        entries[j] = key;
+    }
+
+    const size_t to_delete = count - keep_before_new;
+    for (size_t i = 0u; i < to_delete; ++i) {
+        wchar_t del_path[kPathCap]{};
+        if (_snwprintf_s(del_path, _countof(del_path), _TRUNCATE, L"%s%s%s", g_dump_dir, sep, entries[i].name) > 0) {
+            DeleteFileW(del_path);
+            const size_t dlen = std::wcslen(del_path);
+            if (dlen > 4u && _wcsicmp(del_path + dlen - 4u, L".dmp") == 0) {
+                wchar_t tri_path[kPathCap]{};
+                wcsncpy_s(tri_path, _countof(tri_path), del_path, dlen - 4u);
+                wcsncat_s(tri_path, _countof(tri_path), L".triage.txt", _TRUNCATE);
+                DeleteFileW(tri_path);
+            }
+        }
+    }
+}
+
+void WriteCrashTriageFileNoAlloc(const wchar_t* dmp_path, const char* dmp_utf8_redacted, bool dmp_ok) noexcept {
+    if (!g_write_triage_txt || !dmp_path || !dmp_path[0]) return;
+    wchar_t tri_path[kPathCap]{};
+    const size_t dlen = std::wcslen(dmp_path);
+    if (dlen > 4u && _wcsicmp(dmp_path + dlen - 4u, L".dmp") == 0) {
+        wcsncpy_s(tri_path, _countof(tri_path), dmp_path, dlen - 4u);
+        wcsncat_s(tri_path, _countof(tri_path), L".triage.txt", _TRUNCATE);
+    } else {
+        _snwprintf_s(tri_path, _countof(tri_path), _TRUNCATE, L"%s.triage.txt", dmp_path);
+    }
+
+    HANDLE h = CreateFileW(tri_path, GENERIC_WRITE, FILE_SHARE_READ, nullptr,
+                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return;
+
+    char buf[8192]{};
+    size_t pos = 0u;
+    auto append = [&](const char* s) noexcept {
+        if (!s) return;
+        const size_t n = std::strlen(s);
+        if (pos + n < sizeof(buf)) {
+            std::memcpy(buf + pos, s, n);
+            pos += n;
+            buf[pos] = '\0';
+        }
+    };
+
+    uintptr_t rip = 0u, rsp = 0u, rbp = 0u;
+    uintptr_t exc_addr = 0u;
+    bool has_av = false;
+    ULONG_PTR av_op = 0u, av_addr = 0u;
+    if (g_crash_ctx.exc_ptrs) {
+        if (g_crash_ctx.exc_ptrs->ExceptionRecord) {
+            const auto* er = g_crash_ctx.exc_ptrs->ExceptionRecord;
+            exc_addr = reinterpret_cast<uintptr_t>(er->ExceptionAddress);
+            if (er->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && er->NumberParameters >= 2u) {
+                has_av  = true;
+                av_op   = er->ExceptionInformation[0];
+                av_addr = er->ExceptionInformation[1];
+            }
+        }
+        if (g_crash_ctx.exc_ptrs->ContextRecord) {
+            rip = static_cast<uintptr_t>(g_crash_ctx.exc_ptrs->ContextRecord->Rip);
+            rsp = static_cast<uintptr_t>(g_crash_ctx.exc_ptrs->ContextRecord->Rsp);
+            rbp = static_cast<uintptr_t>(g_crash_ctx.exc_ptrs->ContextRecord->Rbp);
+        }
+    }
+    const uintptr_t fault_ip = rip ? rip : exc_addr;
+
+    char fault_mod[128]{};
+    uintptr_t fault_rva = 0u;
+    HMODULE fault_hmod = nullptr;
+    const bool mod_resolved = ResolveModuleAndRvaSafe(fault_ip, fault_mod, sizeof(fault_mod), fault_rva, &fault_hmod);
+
+    const char* owner_bucket = "UNKNOWN";
+    if (mod_resolved) {
+        if (g_self_base && reinterpret_cast<uintptr_t>(fault_hmod) == g_self_base) {
+            owner_bucket = "SELF_PLUGIN";
+        } else if (g_host_base && reinterpret_cast<uintptr_t>(fault_hmod) == g_host_base) {
+            owner_bucket = "HOST_EXE";
+        } else {
+            owner_bucket = "FOREIGN_OR_SYSTEM_MODULE";
+        }
+    } else if (fault_ip) {
+        const auto insp = eng::compat::InspectTargetOwnership(fault_ip, g_host_base);
+        if (insp.kind == eng::compat::OwnerKind::SelfHook) {
+            owner_bucket = "SELF_JIT_OR_TRAMPOLINE";
+        } else {
+            owner_bucket = "UNMAPPED_OR_DYNAMIC_CODE";
+        }
+    }
+
+    char line[512]{};
+    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                "=== PdxPerfAccel Auto Crash Triage ===\r\n"
+                "plugin=%s\r\n"
+                "pid=%lu tid=%lu\r\n"
+                "exception=0x%08lX (%s)\r\n"
+                "rip=0x%016llX rsp=0x%016llX rbp=0x%016llX\r\n"
+                "fault_location=%s+0x%llX\r\n"
+                "ownership_hint=%s\r\n",
+                g_plugin_label[0] ? g_plugin_label : "unknown",
+                static_cast<unsigned long>(GetCurrentProcessId()),
+                static_cast<unsigned long>(g_crash_ctx.crash_tid),
+                static_cast<unsigned long>(g_crash_ctx.exc_code),
+                ExceptionCodeName(g_crash_ctx.exc_code),
+                static_cast<unsigned long long>(fault_ip),
+                static_cast<unsigned long long>(rsp),
+                static_cast<unsigned long long>(rbp),
+                mod_resolved ? fault_mod : "<no_module>",
+                static_cast<unsigned long long>(fault_rva),
+                owner_bucket);
+    append(line);
+
+    if (has_av) {
+        const char* op_str = (av_op == 0u) ? "READ" : ((av_op == 1u) ? "WRITE" : ((av_op == 8u) ? "DEP_EXEC" : "OTHER"));
+        _snprintf_s(line, sizeof(line), _TRUNCATE,
+                    "access_violation=%s target=0x%016llX\r\n",
+                    op_str, static_cast<unsigned long long>(av_addr));
+        append(line);
+    }
+
+    _snprintf_s(line, sizeof(line), _TRUNCATE,
+                "minidump=%s (%s)\r\n"
+                "foreign_modules=[%s]\r\n"
+                "stack_module_hints:\r\n",
+                dmp_utf8_redacted ? dmp_utf8_redacted : "",
+                dmp_ok ? "OK" : "FAILED",
+                eng::compat::GetDetectedForeignModsSummary());
+    append(line);
+
+    if (rsp != 0u) {
+        uint32_t found = 0u;
+        const uintptr_t aligned_rsp = rsp & ~static_cast<uintptr_t>(7u);
+        for (size_t off = 0u; off < 0x400u && found < 16u; off += 8u) {
+            uintptr_t cand = 0u;
+            if (!SafeReadPtr(aligned_rsp + off, cand)) break;
+            if (cand < 0x10000u) continue;
+            char smod[128]{};
+            uintptr_t srva = 0u;
+            HMODULE shmod = nullptr;
+            if (ResolveModuleAndRvaSafe(cand, smod, sizeof(smod), srva, &shmod)) {
+                const bool is_self = (g_self_base && reinterpret_cast<uintptr_t>(shmod) == g_self_base);
+                const bool is_host = (g_host_base && reinterpret_cast<uintptr_t>(shmod) == g_host_base);
+                _snprintf_s(line, sizeof(line), _TRUNCATE,
+                            "  [+0x%03zX] %s+0x%llX%s\r\n",
+                            off, smod, static_cast<unsigned long long>(srva),
+                            is_self ? "  <-- SELF_PLUGIN" : (is_host ? "  <-- HOST_EXE" : ""));
+                append(line);
+                ++found;
+            }
+        }
+    }
+
+    DWORD written = 0u;
+    WriteFile(h, buf, static_cast<DWORD>(pos), &written, nullptr);
+    FlushFileBuffers(h);
+    CloseHandle(h);
+}
+
 void WriteCrashDumpOnHelperThread() noexcept {
     eng::log::NotifyProcessTerminating();
     eng::log::FlushAll();
 
     EnsureDirectoryTreeW(g_dump_dir);
+    PruneOldDumpsNoAlloc();
 
     SYSTEMTIME st{};
     GetLocalTime(&st);
@@ -236,10 +497,14 @@ void WriteCrashDumpOnHelperThread() noexcept {
     FlushFileBuffers(hFile);
     CloseHandle(hFile);
 
+    char dmp_utf8[kPathCap * 3u]{};
+    WideCharToMultiByte(CP_UTF8, 0, dmp_path, -1, dmp_utf8, static_cast<int>(sizeof(dmp_utf8)), nullptr, nullptr);
+    dmp_utf8[sizeof(dmp_utf8) - 1u] = '\0';
+    RedactUserPathUtf8(dmp_utf8);
+
+    WriteCrashTriageFileNoAlloc(dmp_path, dmp_utf8, ok != FALSE);
+
     if (g_log_path[0] != '\0') {
-        char dmp_utf8[kPathCap * 3u]{};
-        WideCharToMultiByte(CP_UTF8, 0, dmp_path, -1, dmp_utf8, static_cast<int>(sizeof(dmp_utf8)), nullptr, nullptr);
-        dmp_utf8[sizeof(dmp_utf8) - 1u] = '\0';
         char line[sizeof(dmp_utf8) + 128u]{};
         _snprintf_s(line, sizeof(line), _TRUNCATE,
                     "[crash_dump] exception=0x%08lX tid=%lu minidump=%s (%s)",
@@ -306,8 +571,17 @@ bool InstallCrashDumpHandler(const CrashDumpConfig& cfg) noexcept {
     } else {
         g_log_path[0] = '\0';
     }
-    g_minidump_type  = cfg.minidump_type;
-    g_chain_previous = cfg.chain_previous;
+    g_minidump_type      = cfg.minidump_type;
+    g_chain_previous     = cfg.chain_previous;
+    g_host_base          = cfg.host_base;
+    g_self_base          = cfg.self_base;
+    g_max_retained_dumps = (cfg.max_retained_dumps > 0u) ? cfg.max_retained_dumps : 5u;
+    g_write_triage_txt   = cfg.write_triage_txt;
+    if (cfg.plugin_label && cfg.plugin_label[0]) {
+        strncpy_s(g_plugin_label, cfg.plugin_label, _TRUNCATE);
+    } else {
+        g_plugin_label[0] = '\0';
+    }
     g_dump_triggered.clear(std::memory_order_release);
 
     EnsureDirectoryTreeW(g_dump_dir);
@@ -386,6 +660,55 @@ void UninstallCrashDumpHandler(bool process_terminating) noexcept {
     }
 
     ReleaseSRWLockExclusive(&g_install_lock);
+}
+
+void RedactUserPathUtf8(char* buf) noexcept {
+    if (!buf || !buf[0]) return;
+    auto eq_ci = [](char a, char b) noexcept -> bool {
+        if (a >= 'A' && a <= 'Z') a = static_cast<char>(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = static_cast<char>(b - 'A' + 'a');
+        return a == b;
+    };
+    const char* marker = "users";
+    size_t len = std::strlen(buf);
+    for (size_t i = 0u; i + 7u < len; ++i) {
+        const bool sep_before = (buf[i] == '\\' || buf[i] == '/');
+        if (!sep_before) continue;
+        bool match = true;
+        for (size_t k = 0u; k < 5u; ++k) {
+            if (!eq_ci(buf[i + 1u + k], marker[k])) {
+                match = false;
+                break;
+            }
+        }
+        if (!match) continue;
+        const char sep_after = buf[i + 6u];
+        if (sep_after != '\\' && sep_after != '/') continue;
+        const size_t name_start = i + 7u;
+        size_t name_end = name_start;
+        while (name_end < len && buf[name_end] != '\\' && buf[name_end] != '/') {
+            ++name_end;
+        }
+        if (name_end <= name_start) continue;
+        static constexpr char kRed[] = "<USER>";
+        static constexpr size_t kRedLen = sizeof(kRed) - 1u;
+        const size_t name_len = name_end - name_start;
+        if (name_len == kRedLen && std::memcmp(buf + name_start, kRed, kRedLen) == 0) {
+            i = name_end;
+            continue;
+        }
+        if (name_len >= kRedLen) {
+            std::memcpy(buf + name_start, kRed, kRedLen);
+            const size_t tail_len = len - name_end + 1u;
+            std::memmove(buf + name_start + kRedLen, buf + name_end, tail_len);
+            len -= (name_len - kRedLen);
+            i = name_start + kRedLen;
+        } else {
+            // Short username (<6 chars): mask in place with '*' so buffer never overflows.
+            for (size_t p = name_start; p < name_end; ++p) buf[p] = '*';
+            i = name_end;
+        }
+    }
 }
 
 bool IsCrashDumpHandlerInstalled() noexcept {

@@ -29,7 +29,9 @@ CodeRange             g_self_ranges[kMaxSelfRanges]{};
 std::atomic<uint32_t> g_self_range_cnt{0};
 
 char  g_self_label[128]      = {};
-char  g_foreign_summary[256] = "none";
+char  g_foreign_summary[512] = "none";
+std::atomic<uint32_t> g_last_scanned_epoch{0};
+std::atomic_flag      g_scan_lock = ATOMIC_FLAG_INIT;
 void* g_ldr_cookie           = nullptr;
 
 struct UnicodeStringLocal {
@@ -110,6 +112,18 @@ void ExtractBaseName(const char* full_path, char* out, size_t cap) {
     strncpy_s(out, cap, base, _TRUNCATE);
 }
 
+bool GetModulePathUtf8(HMODULE mod, char* out, size_t cap) {
+    if (!out || cap == 0) return false;
+    out[0] = '\0';
+    wchar_t wfull[4096] = {};
+    DWORD n = GetModuleFileNameW(mod, wfull, static_cast<DWORD>(sizeof(wfull) / sizeof(wfull[0])));
+    if (n == 0 || n >= static_cast<DWORD>(sizeof(wfull) / sizeof(wfull[0]))) return false;
+    int ulen = WideCharToMultiByte(CP_UTF8, 0, wfull, static_cast<int>(n), out, static_cast<int>(cap - 1), nullptr, nullptr);
+    if (ulen <= 0) return false;
+    out[ulen] = '\0';
+    return true;
+}
+
 bool ContainsAsciiICase(const char* hay, const char* needle) {
     if (!hay || !needle || !needle[0]) return false;
     size_t nlen = strlen(needle);
@@ -129,6 +143,12 @@ bool ContainsAsciiICase(const char* hay, const char* needle) {
 }
 
 void ScanLoadedModules() {
+    if (g_scan_lock.test_and_set(std::memory_order_acquire)) return;
+    struct UnlockGuard {
+        ~UnlockGuard() { g_scan_lock.clear(std::memory_order_release); }
+    } unlock_guard;
+
+    const uint32_t cur_epoch = g_dll_load_epoch.load(std::memory_order_acquire);
     HMODULE mods[512]{};
     DWORD needed = 0;
     if (!EnumProcessModules(GetCurrentProcess(), mods, sizeof(mods), &needed)) return;
@@ -137,42 +157,51 @@ void ScanLoadedModules() {
 
     static const char* kNotablePatterns[] = {
         "unicode", "chinese", "cn_patch", "52", "han", "translation",
-        "reshade", "specialk", "rtss", "d3d9", "dinput8", "dxgi", "imgui", "hook"
+        "reshade", "specialk", "rtss", "d3d9", "dinput8", "dxgi", "imgui", "hook",
+        "gameoverlayrenderer", "acgenral", "aclayers", "nvspcap", "obs-",
+        "graphics-hook", "dxvk", "vkd3d", "rivatuner", "overwolf", "bandicam", "fraps"
     };
 
-    g_foreign_summary[0] = '\0';
+    char local_summary[512] = {};
     size_t pos = 0;
     for (DWORD i = 0; i < count; ++i) {
         uintptr_t mb = reinterpret_cast<uintptr_t>(mods[i]);
         if (mb == g_host_base || mb == g_self_base) continue;
-        char full[MAX_PATH] = {};
-        if (!GetModuleFileNameA(mods[i], full, MAX_PATH)) continue;
-        if (ContainsAsciiICase(full, "\\windows\\system32\\") ||
-            ContainsAsciiICase(full, "\\windows\\winsxs\\")) {
-            continue;
-        }
+        char full[1024] = {};
+        if (!GetModulePathUtf8(mods[i], full, sizeof(full))) continue;
         char base[128] = {};
         ExtractBaseName(full, base, sizeof(base));
-        bool notable = false;
-        for (const char* pat : kNotablePatterns) {
-            if (ContainsAsciiICase(base, pat)) { notable = true; break; }
+        const bool is_appcompat = ContainsAsciiICase(base, "acgenral") || ContainsAsciiICase(base, "aclayers");
+        if (!is_appcompat &&
+            (ContainsAsciiICase(full, "\\windows\\system32\\") ||
+             ContainsAsciiICase(full, "\\windows\\winsxs\\"))) {
+            continue;
+        }
+        bool notable = is_appcompat;
+        if (!notable) {
+            for (const char* pat : kNotablePatterns) {
+                if (ContainsAsciiICase(base, pat)) { notable = true; break; }
+            }
         }
         if (notable) {
-            if (pos > 0 && pos + 2 < sizeof(g_foreign_summary)) {
-                g_foreign_summary[pos++] = ',';
-                g_foreign_summary[pos++] = ' ';
+            if (pos > 0 && pos + 2 < sizeof(local_summary)) {
+                local_summary[pos++] = ',';
+                local_summary[pos++] = ' ';
             }
             size_t blen = strlen(base);
-            if (pos + blen + 1 < sizeof(g_foreign_summary)) {
-                memcpy(g_foreign_summary + pos, base, blen);
+            if (pos + blen + 1 < sizeof(local_summary)) {
+                memcpy(local_summary + pos, base, blen);
                 pos += blen;
-                g_foreign_summary[pos] = '\0';
+                local_summary[pos] = '\0';
             }
         }
     }
     if (pos == 0) {
         strncpy_s(g_foreign_summary, "none", _TRUNCATE);
+    } else {
+        strncpy_s(g_foreign_summary, local_summary, _TRUNCATE);
     }
+    g_last_scanned_epoch.store(cur_epoch, std::memory_order_release);
 }
 
 }
@@ -317,8 +346,8 @@ TargetInspection InspectTargetOwnership(uintptr_t target_addr, uintptr_t host_ba
     HMODULE hOwner = nullptr;
     if (GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                            reinterpret_cast<LPCSTR>(final_dst), &hOwner) && hOwner) {
-        char full[MAX_PATH] = {};
-        if (GetModuleFileNameA(hOwner, full, MAX_PATH)) {
+        char full[1024] = {};
+        if (GetModulePathUtf8(hOwner, full, sizeof(full))) {
             ExtractBaseName(full, res.owner_mod, sizeof(res.owner_mod));
         } else {
             strncpy_s(res.owner_mod, "<unknown_module>", _TRUNCATE);
@@ -377,8 +406,8 @@ PeIdentity InitCompatShield(uintptr_t host_base, uintptr_t self_base, const char
     if (self_label && self_label[0]) {
         strncpy_s(g_self_label, self_label, _TRUNCATE);
     } else if (self_base) {
-        char full[MAX_PATH] = {};
-        if (GetModuleFileNameA(reinterpret_cast<HMODULE>(self_base), full, MAX_PATH)) {
+        char full[1024] = {};
+        if (GetModulePathUtf8(reinterpret_cast<HMODULE>(self_base), full, sizeof(full))) {
             ExtractBaseName(full, g_self_label, sizeof(g_self_label));
         }
     }
@@ -400,9 +429,9 @@ PeIdentity InitCompatShield(uintptr_t host_base, uintptr_t self_base, const char
 
     ScanLoadedModules();
 
-    sprintf_s(id.summary,
-              "PE(img=0x%X, ts=0x%08X) | foreign_dlls=[%s]",
-              id.size_of_image, id.timestamp, g_foreign_summary);
+    _snprintf_s(id.summary, sizeof(id.summary), _TRUNCATE,
+                "PE(img=0x%X, ts=0x%08X) | foreign_dlls=[%s]",
+                id.size_of_image, id.timestamp, g_foreign_summary);
     return id;
 }
 
@@ -421,6 +450,9 @@ void ShutdownCompatShield(bool process_terminating) {
 }
 
 const char* GetDetectedForeignModsSummary() {
+    if (g_dll_load_epoch.load(std::memory_order_acquire) != g_last_scanned_epoch.load(std::memory_order_acquire)) {
+        ScanLoadedModules();
+    }
     return g_foreign_summary;
 }
 

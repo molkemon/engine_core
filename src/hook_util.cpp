@@ -1035,6 +1035,72 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
             } else {
                 return false;
             }
+        } else if (ins.is_jcc_rel32 && ins.len >= 6u && ins.imm_size == 4u &&
+                   ins.opcode_off + 1u < ins.len && orig_bytes[src_pos + ins.opcode_off] == 0x0Fu &&
+                   orig_bytes[src_pos + ins.opcode_off + 1u] >= 0x80u &&
+                   orig_bytes[src_pos + ins.opcode_off + 1u] <= 0x8Fu) {
+            const uint8_t cc = static_cast<uint8_t>(orig_bytes[src_pos + ins.opcode_off + 1u] & 0x0Fu);
+            const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
+                                     static_cast<int64_t>(ins.rel32);
+            if (orig_tgt >= static_cast<int64_t>(target_addr) &&
+                orig_tgt < static_cast<int64_t>(target_addr + patch_len)) {
+                return false;
+            }
+            const int64_t new_rel = orig_tgt - static_cast<int64_t>(tramp_rx_addr + dst_pos + 6u);
+            if (new_rel >= INT32_MIN && new_rel <= INT32_MAX) {
+                if (dst_pos + 6u + 14u > tramp_cap) return false;
+                tramp_rw[dst_pos]     = 0x0Fu;
+                tramp_rw[dst_pos + 1] = static_cast<uint8_t>(0x80u | cc);
+                const int32_t r32 = static_cast<int32_t>(new_rel);
+                memcpy(tramp_rw + dst_pos + 2u, &r32, 4u);
+                dst_pos += 6u;
+            } else {
+                if (dst_pos + 16u + 14u > tramp_cap) return false;
+                tramp_rw[dst_pos]     = static_cast<uint8_t>(0x70u | (cc ^ 1u));
+                tramp_rw[dst_pos + 1] = 14u;
+                WriteAbsJmp64(tramp_rw + dst_pos + 2u, static_cast<uint64_t>(orig_tgt));
+                dst_pos += 16u;
+            }
+        } else if (ins.is_rel8_branch && ins.imm_size == 1u && ins.opcode_off < ins.len) {
+            const uint8_t op = orig_bytes[src_pos + ins.opcode_off];
+            const int8_t rel8 = static_cast<int8_t>(orig_bytes[src_pos + ins.imm_off]);
+            const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
+                                     static_cast<int64_t>(rel8);
+            if (orig_tgt >= static_cast<int64_t>(target_addr) &&
+                orig_tgt < static_cast<int64_t>(target_addr + patch_len)) {
+                return false;
+            }
+            if (op == 0xEBu) {
+                const int64_t new_rel = orig_tgt - static_cast<int64_t>(tramp_rx_addr + dst_pos + 5u);
+                if (new_rel >= INT32_MIN && new_rel <= INT32_MAX) {
+                    if (dst_pos + 5u + 14u > tramp_cap) return false;
+                    WriteRel32Jmp(tramp_rw + dst_pos, tramp_rx_addr + dst_pos, static_cast<uintptr_t>(orig_tgt));
+                    dst_pos += 5u;
+                } else {
+                    if (dst_pos + 14u + 14u > tramp_cap) return false;
+                    WriteAbsJmp64(tramp_rw + dst_pos, static_cast<uint64_t>(orig_tgt));
+                    dst_pos += 14u;
+                }
+            } else if (op >= 0x70u && op <= 0x7Fu) {
+                const uint8_t cc = static_cast<uint8_t>(op & 0x0Fu);
+                const int64_t new_rel = orig_tgt - static_cast<int64_t>(tramp_rx_addr + dst_pos + 6u);
+                if (new_rel >= INT32_MIN && new_rel <= INT32_MAX) {
+                    if (dst_pos + 6u + 14u > tramp_cap) return false;
+                    tramp_rw[dst_pos]     = 0x0Fu;
+                    tramp_rw[dst_pos + 1] = static_cast<uint8_t>(0x80u | cc);
+                    const int32_t r32 = static_cast<int32_t>(new_rel);
+                    memcpy(tramp_rw + dst_pos + 2u, &r32, 4u);
+                    dst_pos += 6u;
+                } else {
+                    if (dst_pos + 16u + 14u > tramp_cap) return false;
+                    tramp_rw[dst_pos]     = static_cast<uint8_t>(0x70u | (cc ^ 1u));
+                    tramp_rw[dst_pos + 1] = 14u;
+                    WriteAbsJmp64(tramp_rw + dst_pos + 2u, static_cast<uint64_t>(orig_tgt));
+                    dst_pos += 16u;
+                }
+            } else {
+                return false;
+            }
         } else if (ins.is_branch_or_call) {
             return false;
         } else {
@@ -1095,6 +1161,107 @@ void WritePatchedBytes(unsigned char* target, const unsigned char* patch, size_t
     }
 }
 
+constexpr size_t kMaxBatchedTextPages = 512u;
+struct BatchedTextPage {
+    uintptr_t page_base;
+    DWORD     orig_prot;
+};
+BatchedTextPage g_batch_text_pages[kMaxBatchedTextPages]{};
+size_t          g_batch_text_page_cnt = 0u;
+uintptr_t       g_batch_flush_lo      = 0u;
+uintptr_t       g_batch_flush_hi      = 0u;
+
+bool PrepareTextWriteLocked(uintptr_t addr, size_t len, DWORD& out_old_prot, bool& out_batched) {
+    out_old_prot = 0u;
+    out_batched  = false;
+    if (!addr || len == 0u) return false;
+
+    if (InHookBatchLocked()) {
+        const uintptr_t first_page = addr & ~uintptr_t(0xFFFu);
+        const uintptr_t last_page  = (addr + len - 1u) & ~uintptr_t(0xFFFu);
+        size_t need_new = 0u;
+        for (uintptr_t pg = first_page; pg <= last_page; pg += 0x1000u) {
+            bool found = false;
+            for (size_t i = 0u; i < g_batch_text_page_cnt; ++i) {
+                if (g_batch_text_pages[i].page_base == pg) { found = true; break; }
+            }
+            if (!found) ++need_new;
+        }
+        if (g_batch_text_page_cnt + need_new <= kMaxBatchedTextPages) {
+            const size_t prev_cnt = g_batch_text_page_cnt;
+            for (uintptr_t pg = first_page; pg <= last_page; pg += 0x1000u) {
+                bool found = false;
+                for (size_t i = 0u; i < g_batch_text_page_cnt; ++i) {
+                    if (g_batch_text_pages[i].page_base == pg) { found = true; break; }
+                }
+                if (!found) {
+                    DWORD old_p = 0u;
+                    if (!VirtualProtect(reinterpret_cast<void*>(pg), 0x1000u, PAGE_EXECUTE_READWRITE, &old_p)) {
+                        for (size_t r = prev_cnt; r < g_batch_text_page_cnt; ++r) {
+                            DWORD tmp = 0u;
+                            VirtualProtect(reinterpret_cast<void*>(g_batch_text_pages[r].page_base),
+                                           0x1000u, g_batch_text_pages[r].orig_prot, &tmp);
+                        }
+                        g_batch_text_page_cnt = prev_cnt;
+                        return false;
+                    }
+                    g_batch_text_pages[g_batch_text_page_cnt++] = BatchedTextPage{pg, old_p};
+                }
+            }
+            if (g_batch_flush_lo == 0u || addr < g_batch_flush_lo) g_batch_flush_lo = addr;
+            if (addr + len > g_batch_flush_hi) g_batch_flush_hi = addr + len;
+            out_batched = true;
+            return true;
+        }
+    }
+
+    return VirtualProtect(reinterpret_cast<void*>(addr), len, PAGE_EXECUTE_READWRITE, &out_old_prot) != FALSE;
+}
+
+void FinishTextWriteLocked(uintptr_t addr, size_t len, DWORD old_prot, bool batched) {
+    if (batched) return;
+    DWORD tmp = 0u;
+    VirtualProtect(reinterpret_cast<void*>(addr), len, old_prot, &tmp);
+    FlushInstructionCache(GetCurrentProcess(), reinterpret_cast<const void*>(addr), len);
+}
+
+void FlushAndRestoreBatchTextPagesLocked() {
+    if (g_batch_text_page_cnt == 0u) return;
+    // Sort by page_base so contiguous pages with identical orig_prot coalesce into a single VirtualProtect call.
+    for (size_t i = 1u; i < g_batch_text_page_cnt; ++i) {
+        BatchedTextPage key = g_batch_text_pages[i];
+        size_t j = i;
+        while (j > 0u && g_batch_text_pages[j - 1u].page_base > key.page_base) {
+            g_batch_text_pages[j] = g_batch_text_pages[j - 1u];
+            --j;
+        }
+        g_batch_text_pages[j] = key;
+    }
+    size_t i = 0u;
+    while (i < g_batch_text_page_cnt) {
+        const uintptr_t run_base = g_batch_text_pages[i].page_base;
+        const DWORD     run_prot = g_batch_text_pages[i].orig_prot;
+        size_t run_len = 0x1000u;
+        ++i;
+        while (i < g_batch_text_page_cnt &&
+               g_batch_text_pages[i].page_base == run_base + run_len &&
+               g_batch_text_pages[i].orig_prot == run_prot) {
+            run_len += 0x1000u;
+            ++i;
+        }
+        DWORD tmp = 0u;
+        VirtualProtect(reinterpret_cast<void*>(run_base), run_len, run_prot, &tmp);
+    }
+    if (g_batch_flush_hi > g_batch_flush_lo) {
+        FlushInstructionCache(GetCurrentProcess(),
+                              reinterpret_cast<const void*>(g_batch_flush_lo),
+                              g_batch_flush_hi - g_batch_flush_lo);
+    }
+    g_batch_text_page_cnt = 0u;
+    g_batch_flush_lo      = 0u;
+    g_batch_flush_hi      = 0u;
+}
+
 bool RestoreRecord(HookRecord& rec) {
     if (!rec.active) return false;
     if (rec.kind == HookKind::VTableAtomic || rec.kind == HookKind::PtrSlot) {
@@ -1125,14 +1292,13 @@ bool RestoreRecord(HookRecord& rec) {
             return false;
         }
         DWORD old_prot = 0;
-        if (!VirtualProtect(target, rec.patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        bool batched = false;
+        if (!PrepareTextWriteLocked(rec.target_addr, rec.patch_len, old_prot, batched)) {
             return false;
         }
         WritePatchedBytes(target, rec.orig_bytes, rec.patch_len);
         if (InHookBatchLocked()) g_batch_has_writes = true;
-        DWORD tmp = 0;
-        VirtualProtect(target, rec.patch_len, old_prot, &tmp);
-        FlushInstructionCache(GetCurrentProcess(), target, rec.patch_len);
+        FinishTextWriteLocked(rec.target_addr, rec.patch_len, old_prot, batched);
         rec.active = false;
         return true;
     }
@@ -1160,6 +1326,17 @@ bool SealNearPoolLocked() {
         FlushInstructionCache(GetCurrentProcess(), c.rx_base, c.used ? c.used : c.size);
         c.is_rx        = true;
         c.dirty_icache = false;
+    }
+    if (eng::mem::IsProcessCfgEnabled()) {
+        for (size_t i = 0; i < g_hook_count; ++i) {
+            if (!g_hooks[i].active) continue;
+            if (g_hooks[i].trampoline) {
+                (void)eng::mem::RegisterCfgValidCallTarget(g_hooks[i].trampoline);
+            }
+            if (g_hook_entry_addr[i] != 0u) {
+                (void)eng::mem::RegisterCfgValidCallTarget(reinterpret_cast<void*>(g_hook_entry_addr[i]));
+            }
+        }
     }
     return all_ok;
 }
@@ -1606,7 +1783,7 @@ bool InstallInlineAutoInternal(const char* name,
             if (!local_guard.EnsureRipNotInRange(patch_addr, max_possible_len, true)) return false;
         }
 
-        const size_t tramp_cap = max_possible_len + 36u;
+        const size_t tramp_cap = max_possible_len + 64u;
         bool is_near = false;
         unsigned char* stub_rw = nullptr;
         unsigned char* stub_rx = nullptr;
@@ -1667,7 +1844,8 @@ bool InstallInlineAutoInternal(const char* name,
 
         auto* target = reinterpret_cast<unsigned char*>(patch_addr);
         DWORD old_prot = 0;
-        if (!VirtualProtect(target, actual_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        bool batched = false;
+        if (!PrepareTextWriteLocked(patch_addr, actual_len, old_prot, batched)) {
             *out_orig = nullptr;
             return false;
         }
@@ -1683,9 +1861,7 @@ bool InstallInlineAutoInternal(const char* name,
         WritePatchedBytes(target, patch, actual_len);
         if (in_batch) g_batch_has_writes = true;
 
-        DWORD tmp = 0;
-        VirtualProtect(target, actual_len, old_prot, &tmp);
-        FlushInstructionCache(GetCurrentProcess(), target, actual_len);
+        FinishTextWriteLocked(patch_addr, actual_len, old_prot, batched);
 
         HookRecord& rec = AllocHookRecordLocked(orig_entry_addr);
         rec.name             = name;
@@ -1792,6 +1968,7 @@ void EndHookBatch() {
     RegistryLockGuard lock;
     if (g_batch_depth == 0u) return;
     if (--g_batch_depth > 0u) return;
+    FlushAndRestoreBatchTextPagesLocked();
     g_batch_has_writes = false;
     SealNearPoolLocked();
     g_batch_guard.ResumeAll();
@@ -1849,7 +2026,8 @@ bool InstallRawNear5Jump(const char* name,
         }
 
         DWORD old_prot = 0;
-        if (!VirtualProtect(target, patch_len, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+        bool batched = false;
+        if (!PrepareTextWriteLocked(patch_addr, patch_len, old_prot, batched)) return false;
 
         unsigned char patch[32]{};
         WriteRel32Jmp(patch, patch_addr, reinterpret_cast<uintptr_t>(stub_target));
@@ -1857,9 +2035,7 @@ bool InstallRawNear5Jump(const char* name,
         WritePatchedBytes(target, patch, patch_len);
         if (in_batch) g_batch_has_writes = true;
 
-        DWORD tmp = 0;
-        VirtualProtect(target, patch_len, old_prot, &tmp);
-        FlushInstructionCache(GetCurrentProcess(), target, patch_len);
+        FinishTextWriteLocked(patch_addr, patch_len, old_prot, batched);
 
         HookRecord& rec = AllocHookRecordLocked(target_addr);
         rec.name             = name;
@@ -2113,7 +2289,7 @@ bool InstallHookNear5(const char* name,
             return false;
         }
 
-        const size_t tramp_cap = actual_near_len + 36u;
+        const size_t tramp_cap = actual_near_len + 64u;
         bool is_near = false;
         unsigned char* relay_rw = nullptr;
         unsigned char* relay_rx = nullptr;
@@ -2142,7 +2318,8 @@ bool InstallHookNear5(const char* name,
         MemoryBarrier();
 
         DWORD old_prot = 0;
-        if (!VirtualProtect(target, actual_near_len, PAGE_EXECUTE_READWRITE, &old_prot)) {
+        bool batched = false;
+        if (!PrepareTextWriteLocked(patch_addr, actual_near_len, old_prot, batched)) {
             *out_orig = nullptr;
             return false;
         }
@@ -2153,9 +2330,7 @@ bool InstallHookNear5(const char* name,
         WritePatchedBytes(target, patch, actual_near_len);
         if (in_batch) g_batch_has_writes = true;
 
-        DWORD tmp = 0;
-        VirtualProtect(target, actual_near_len, old_prot, &tmp);
-        FlushInstructionCache(GetCurrentProcess(), target, actual_near_len);
+        FinishTextWriteLocked(patch_addr, actual_near_len, old_prot, batched);
 
         HookRecord& rec = AllocHookRecordLocked(target_addr);
         rec.name             = name;
@@ -2215,14 +2390,13 @@ bool InstallCodeBytesPatch(const char* name,
 
     auto* target = reinterpret_cast<unsigned char*>(target_addr);
     DWORD old_prot = 0;
-    if (!VirtualProtect(target, len, PAGE_EXECUTE_READWRITE, &old_prot)) return false;
+    bool batched = false;
+    if (!PrepareTextWriteLocked(target_addr, len, old_prot, batched)) return false;
 
     WritePatchedBytes(target, patch_bytes, len);
     if (in_batch) g_batch_has_writes = true;
 
-    DWORD tmp = 0;
-    VirtualProtect(target, len, old_prot, &tmp);
-    FlushInstructionCache(GetCurrentProcess(), target, len);
+    FinishTextWriteLocked(target_addr, len, old_prot, batched);
 
     HookRecord& rec = AllocHookRecordLocked(target_addr);
     rec.name             = name;

@@ -51,6 +51,14 @@ const GrowableFunctionTableApi& GetGrowableFunctionTableApi() noexcept;
 bool RegisterGrowableUnwindTable(WxDualMap& region, size_t code_offset = 0, size_t code_size = 0) noexcept;
 void UnregisterGrowableUnwindTable(WxDualMap& region, bool process_terminating = false) noexcept;
 
+// Dynamic Control Flow Guard (CFG) valid-call-target registration (0 static IAT; Win7/non-CFG no-op).
+bool IsProcessCfgEnabled() noexcept;
+bool RegisterCfgValidCallTarget(void* target_addr, size_t region_size = 0) noexcept;
+bool RegisterCfgValidCallTargetsRange(void* base_addr,
+                                      size_t region_size,
+                                      const size_t* offsets,
+                                      size_t count) noexcept;
+
 struct DataRegion {
     void*  ptr             = nullptr;
     size_t size            = 0;

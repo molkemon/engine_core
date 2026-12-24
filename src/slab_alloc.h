@@ -26,6 +26,8 @@ struct SlabBinding {
     uintptr_t   rva_iat_heap_free    = 0;
     uintptr_t   rva_iat_heap_realloc = 0;
     uintptr_t   rva_iat_heap_size    = 0;
+    size_t      max_alloc_bytes      = 0;
+    bool        allow_under_wine     = false;
 };
 
 bool InitSlabAllocator(const SlabBinding& binding, const char* log_path);
@@ -33,7 +35,9 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path);
 bool InitSlabAllocatorAutoIat(uintptr_t host_base,
                               const char* host_name,
                               const char* log_tag,
-                              const char* log_path);
+                              const char* log_path,
+                              size_t max_alloc_bytes = 0,
+                              bool allow_under_wine = false);
 
 void ShutdownSlabAllocator();
 

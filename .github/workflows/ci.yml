@@ -1,0 +1,41 @@
+name: CI (engine_core Win64)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout engine_core
+        uses: actions/checkout@v4
+        with:
+          path: engine_core
+
+      - name: Checkout sibling sig_engine
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/sig_engine
+          path: sig_engine
+
+      - name: Checkout EU4 third_party deps (mimalloc/zlib-ng/libdeflate)
+        uses: actions/checkout@v4
+        with:
+          repository: nsYW/EU4-Perf-Accelerator
+          path: eu4_deps
+          sparse-checkout: |
+            src/third_party
+
+      - name: Setup MSVC x64 Developer Environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Configure & Build engine_core (MSVC x64 Release)
+        run: |
+          cmake -S engine_core -B build -A x64 -DSIG_ENGINE_DIR="$PWD/sig_engine" -DTHIRD_PARTY_DIR="$PWD/eu4_deps/src/third_party"
+          cmake --build build --config Release -- /m

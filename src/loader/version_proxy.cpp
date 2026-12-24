@@ -28,9 +28,9 @@ namespace {
 HMODULE g_sys_version = nullptr;
 bool g_plugins_loaded = false;
 
-bool InitSystemVersion() {
+bool InitSystemVersion(HMODULE self_mod) {
     if (g_sys_version) return true;
-    g_sys_version = eng::loader::LoadSystemDll(L"version.dll");
+    g_sys_version = eng::loader::LoadChainedOrSystemDll(self_mod, L"version_orig.dll", L"version.dll");
     if (!g_sys_version) return false;
 
     using eng::loader::ResolveOrStub;
@@ -64,7 +64,7 @@ BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
         HMODULE hPinnedSelf = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&DllMain), &hPinnedSelf);
-        if (!InitSystemVersion()) return FALSE;
+        if (!InitSystemVersion(hinstDLL)) return FALSE;
 
         wchar_t exe_dir[eng::loader::kPathBufLen] = {};
         if (!g_plugins_loaded && eng::loader::MatchTargetProcess(ENG_PROXY_TARGET_EXE, exe_dir, eng::loader::kPathBufLen)) {

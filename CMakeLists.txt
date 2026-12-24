@@ -54,6 +54,7 @@ add_library(engine_core STATIC
     src/parallel_save_arena.cpp
     src/async_commit_spool.cpp
     src/startup_prefetch.cpp
+    src/present_adapter.cpp
 )
 target_compile_features(engine_core PUBLIC cxx_std_20)
 if(MSVC)

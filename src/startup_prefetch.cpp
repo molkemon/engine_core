@@ -3,6 +3,7 @@
 
 #include "startup_prefetch.h"
 #include "fpu_guard.h"
+#include "ioring_reader.h"
 #include "os_tune.h"
 #include "par_pool.h"
 
@@ -673,7 +674,114 @@ unsigned long __stdcall DirectPrefetchWorkerEntry(void* raw_param) {
         return 0u;
     }
 
+    constexpr size_t kIoRingBatchFiles = 8u;
+    engine_core::IoRingBatchReader io_ring;
+    const bool use_ioring = !eng::os::IsWineEnvironment() && io_ring.Init(16u, true) && io_ring.IsUsingIoRing();
+    std::vector<uint8_t> ring_buf;
+    if (use_ioring) {
+        try {
+            ring_buf.resize(kIoRingBatchFiles * kReadChunkBytes);
+        } catch (...) {
+            io_ring.Shutdown();
+        }
+    }
+
     const uint64_t total = static_cast<uint64_t>(state->paths.size());
+    if (io_ring.IsUsingIoRing() && ring_buf.size() >= kIoRingBatchFiles * kReadChunkBytes) {
+        struct PendingSmallFile {
+            HANDLE   handle = INVALID_HANDLE_VALUE;
+            uint64_t grant  = 0u;
+            uint64_t offset = 0u;
+            uint64_t read   = 0u;
+        };
+        PendingSmallFile pending[kIoRingBatchFiles]{};
+        engine_core::IoRingBatchReader::ReadRequest reqs[kIoRingBatchFiles]{};
+        size_t req_map[kIoRingBatchFiles]{};
+
+        for (;;) {
+            if (state->cancel.load(std::memory_order_acquire) ||
+                state->bytes_reserved.load(std::memory_order_relaxed) >= state->max_total_bytes) {
+                break;
+            }
+            const uint64_t base_idx = state->next_index.fetch_add(kIoRingBatchFiles, std::memory_order_relaxed);
+            if (base_idx >= total) break;
+            const size_t batch_n = static_cast<size_t>((total - base_idx < kIoRingBatchFiles) ? (total - base_idx) : kIoRingBatchFiles);
+
+            size_t small_cnt = 0u;
+            for (size_t i = 0u; i < batch_n; ++i) {
+                if (state->cancel.load(std::memory_order_acquire)) break;
+                const std::wstring& path = state->paths[static_cast<size_t>(base_idx) + i];
+                const DWORD attrs = GetFileAttributesW(path.c_str());
+                if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY)) continue;
+
+                HANDLE hFile = CreateFileW(path.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING,
+                                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN | FILE_FLAG_OVERLAPPED,
+                                           nullptr);
+                if (hFile == INVALID_HANDLE_VALUE) continue;
+                LARGE_INTEGER li{};
+                if (!GetFileSizeEx(hFile, &li) || li.QuadPart <= 0) {
+                    CloseHandle(hFile);
+                    continue;
+                }
+                const uint64_t file_bytes = static_cast<uint64_t>(li.QuadPart);
+                if (file_bytes >= kMappedPrefetchMinBytes) {
+                    CloseHandle(hFile);
+                    (void)PrefetchSingleFile(*state, path, scratch);
+                    continue;
+                }
+                const uint64_t grant = ReserveBudget(state->bytes_reserved, state->max_total_bytes, file_bytes);
+                if (grant == 0u) {
+                    CloseHandle(hFile);
+                    break;
+                }
+                pending[small_cnt++] = PendingSmallFile{hFile, grant, 0u, 0u};
+            }
+
+            while (small_cnt > 0u && !state->cancel.load(std::memory_order_acquire)) {
+                size_t active_reqs = 0u;
+                for (size_t k = 0u; k < small_cnt; ++k) {
+                    if (pending[k].offset >= pending[k].grant) continue;
+                    const uint64_t rem = pending[k].grant - pending[k].offset;
+                    const uint32_t want = static_cast<uint32_t>((rem > kReadChunkBytes) ? kReadChunkBytes : rem);
+                    reqs[active_reqs].file_handle = pending[k].handle;
+                    reqs[active_reqs].offset      = pending[k].offset;
+                    reqs[active_reqs].dst         = ring_buf.data() + k * kReadChunkBytes;
+                    reqs[active_reqs].num_bytes   = want;
+                    reqs[active_reqs].bytes_read  = 0u;
+                    reqs[active_reqs].ok          = false;
+                    req_map[active_reqs]          = k;
+                    ++active_reqs;
+                }
+                if (active_reqs == 0u) break;
+                (void)io_ring.ReadBatch(reqs, active_reqs);
+                for (size_t r = 0u; r < active_reqs; ++r) {
+                    auto& pf = pending[req_map[r]];
+                    if (reqs[r].ok && reqs[r].bytes_read > 0u) {
+                        pf.offset += reqs[r].bytes_read;
+                        pf.read   += reqs[r].bytes_read;
+                        if (reqs[r].bytes_read < reqs[r].num_bytes) pf.offset = pf.grant;
+                    } else {
+                        pf.offset = pf.grant;
+                    }
+                }
+            }
+
+            for (size_t k = 0u; k < small_cnt; ++k) {
+                CloseHandle(pending[k].handle);
+                if (pending[k].read < pending[k].grant && !state->cancel.load(std::memory_order_acquire)) {
+                    state->bytes_reserved.fetch_sub(pending[k].grant - pending[k].read, std::memory_order_relaxed);
+                }
+                if (pending[k].read > 0u) {
+                    state->bytes_prefetched.fetch_add(pending[k].read, std::memory_order_relaxed);
+                    state->files_prefetched.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+        return 0u;
+    }
+
     for (;;) {
         if (state->cancel.load(std::memory_order_acquire)) {
             break;

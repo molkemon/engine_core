@@ -1035,11 +1035,9 @@ bool RelocatePrologueToTrampoline(uintptr_t target_addr,
             } else {
                 return false;
             }
-        } else if (ins.is_jcc_rel32 && ins.len >= 6u && ins.imm_size == 4u &&
-                   ins.opcode_off + 1u < ins.len && orig_bytes[src_pos + ins.opcode_off] == 0x0Fu &&
-                   orig_bytes[src_pos + ins.opcode_off + 1u] >= 0x80u &&
-                   orig_bytes[src_pos + ins.opcode_off + 1u] <= 0x8Fu) {
-            const uint8_t cc = static_cast<uint8_t>(orig_bytes[src_pos + ins.opcode_off + 1u] & 0x0Fu);
+        } else if (ins.is_jcc_rel32 && ins.len == 6u && ins.imm_size == 4u && ins.opcode_off == 1u) {
+            // DecodeInsn points at 8x in 0F 8x rel32. Keep prefixed branches unsupported.
+            const uint8_t cc = static_cast<uint8_t>(orig_bytes[src_pos + ins.opcode_off] & 0x0Fu);
             const int64_t orig_tgt = static_cast<int64_t>(target_addr + src_pos + ins.len) +
                                      static_cast<int64_t>(ins.rel32);
             if (orig_tgt >= static_cast<int64_t>(target_addr) &&

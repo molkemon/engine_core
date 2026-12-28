@@ -1,4 +1,5 @@
 #pragma once
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -101,6 +102,9 @@ bool InstallCodeBytesPatch(const char* name,
                            const unsigned char* expected,
                            const unsigned char* patch_bytes,
                            size_t len);
+
+bool InstallNearCall8(const char* name, uintptr_t site, const uint8_t (&expected)[8],
+                      const uint8_t* code, size_t code_size);
 
 bool InstallPtrSlotPatch(const char* name,
                          uintptr_t slot_addr,
@@ -209,6 +213,28 @@ uint32_t GetNearPoolProtectionForTest();
 
 bool ProbeNearPoolWxForAnchor(uintptr_t anchor_addr, bool* out_is_near = nullptr);
 
+// Win64 call entry. The adapter supplies only the argument and result moves.
+template <size_t A, size_t R>
+inline auto MakeWin64HelperStub(const uint8_t (&args)[A], uintptr_t helper,
+                                const uint8_t (&result)[R]) noexcept {
+    static_assert(sizeof(helper) == 8);
+    constexpr uint8_t enter[] = {0x48, 0x83, 0xEC, 0x28};             // shadow space and alignment
+    constexpr uint8_t load[]  = {0x48, 0xB8};                         // mov rax, imm64
+    constexpr uint8_t call[]  = {0xFF, 0xD0, 0x48, 0x83, 0xC4, 0x28}; // call rax, restore rsp
+    constexpr uint8_t ret = 0xC3;
+    auto assemble = [](const auto&... parts) {
+        std::array<uint8_t, (sizeof(parts) + ...)> bytes{};
+        size_t pos = 0;
+        auto append = [&](const auto& part) {
+            std::memcpy(bytes.data() + pos, &part, sizeof(part));
+            pos += sizeof(part);
+        };
+        (append(parts), ...);
+        return bytes;
+    };
+    return assemble(enter, args, load, helper, call, result, ret);
+}
+
 inline bool EmitRel32Jmp(uint8_t* dst, uintptr_t target) noexcept {
     if (!dst) return false;
     const int64_t disp = static_cast<int64_t>(target) -
@@ -287,6 +313,7 @@ using perf_hook::InstallVTableHookMulti;
 using perf_hook::InstallHookNear5;
 using perf_hook::InstallHook;
 using perf_hook::InstallCodeBytesPatch;
+using perf_hook::InstallNearCall8;
 using perf_hook::InstallPtrSlotPatch;
 using perf_hook::SwapPtrSlotLocked;
 using perf_hook::ResolveIatSlotSafe;
@@ -302,6 +329,7 @@ using perf_hook::GetHookConflictCount;
 using perf_hook::GetHookConflict;
 using perf_hook::GetNearPoolProtectionForTest;
 using perf_hook::ProbeNearPoolWxForAnchor;
+using perf_hook::MakeWin64HelperStub;
 using perf_hook::EmitRel32Jmp;
 using perf_hook::EmitRel32Jcc;
 using perf_hook::EmitLtcgSafeLeafWrapper;

@@ -2357,6 +2357,24 @@ bool InstallHook(const char* name,
     return InstallHookNear5(name, target_addr, expected, patch_len, patch_len, detour_fn, out_orig);
 }
 
+bool InstallNearCall8(const char* name, uintptr_t site, const uint8_t (&expected)[8],
+                      const uint8_t* code, size_t code_size) {
+    if (!site || !code || !code_size) return false;
+    bool is_near = false;
+    void* stub = AllocNearStubForAnchor(site, code_size, &is_near);
+    if (stub && is_near) std::memcpy(stub, code, code_size);
+    if (!SealNearPool() || !stub || !is_near) return false;
+
+    const uintptr_t next = site + 1u + sizeof(int32_t);
+    const uintptr_t target = reinterpret_cast<uintptr_t>(stub);
+    if (!FitsRel32(next, target)) return false;
+    const auto rel = static_cast<int32_t>(static_cast<int64_t>(target) - static_cast<int64_t>(next));
+    uint8_t call[] = {0xE8, 0, 0, 0, 0, 0x0F, 0x1F, 0x00};
+    static_assert(sizeof(call) == sizeof(expected));
+    std::memcpy(call + 1, &rel, sizeof(rel));
+    return InstallCodeBytesPatch(name, site, expected, call, sizeof(call));
+}
+
 bool InstallCodeBytesPatch(const char* name,
                            uintptr_t target_addr,
                            const unsigned char* expected,

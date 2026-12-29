@@ -104,7 +104,7 @@ public:
             total_read += got;
         }
         CloseHandle(hf);
-        raw.resize(total_read);
+        if (total_read != raw.size()) return false;
 
         ParseBuffer(raw);
         loaded_ = true;
@@ -113,7 +113,6 @@ public:
 
     bool LoadFromFile(const char* path) {
         std::wstring wpath = detail::PathToWide(path);
-        if (wpath.empty()) return false;
         return LoadFromFileW(wpath.c_str());
     }
 

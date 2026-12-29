@@ -1,6 +1,7 @@
 #pragma once
 
 #include "os_tune.h"
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 
@@ -9,6 +10,32 @@ namespace eng::tamer {
 inline constexpr uint32_t kDefaultScoutPauseCount      = 16u;
 inline constexpr uint32_t kDefaultTaskWaitSpinUs       = 32u;
 inline constexpr uint32_t kDefaultHourlyStubPauseCount = 256u;
+
+inline bool HasQueuedItems(const volatile int32_t* head, const volatile int32_t* tail) noexcept {
+    return static_cast<int32_t>(static_cast<uint32_t>(*head) - static_cast<uint32_t>(*tail)) > 0;
+}
+
+template<class Counter>
+__forceinline void RecordPoolWorkTimestamp(uint64_t now, uint64_t& local, Counter& shared, const uint64_t& stride) noexcept {
+    local = now;
+    const uint64_t prev = shared.load(std::memory_order_relaxed);
+    if (now > prev && (now - prev) >= stride) {
+        shared.store(now, std::memory_order_relaxed);
+    }
+}
+
+template<size_t Stride, size_t FlagOffset>
+inline bool AnySleepingSlot(const uint8_t* slots, int32_t count) noexcept {
+    static_assert(FlagOffset < Stride);
+    if (!slots) return false;
+    for (int32_t i = 0; i < count; ++i) {
+        if (*reinterpret_cast<const volatile uint8_t*>(
+                slots + static_cast<size_t>(i) * Stride + FlagOffset) == 1u) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct PoolSizingPlan {
     uint32_t normal_workers       = 4;

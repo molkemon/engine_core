@@ -27,7 +27,7 @@ alignas(128) std::atomic<bool>   g_initialized{false};
 alignas(128) std::atomic<int>    g_init_state{0};
 
 alignas(128) std::atomic<uint64_t> g_passthrough_allocs{0};
-alignas(128) std::atomic<uint64_t> g_cross_dll_frees{0};
+alignas(128) std::atomic<uint64_t> g_rtl_mi_frees{0};
 uint64_t g_shielded_hooks = 0;
 
 std::atomic<DWORD> g_passthrough_tls{TLS_OUT_OF_INDEXES};
@@ -69,9 +69,11 @@ __forceinline size_t AlignReq16(size_t bytes) {
     return (bytes <= 16) ? 16 : ((bytes + 15ULL) & ~15ULL);
 }
 
+template<bool Count>
 BOOLEAN NTAPI DetourRtlFreeHeap(PVOID hHeap, ULONG flags, PVOID BaseAddress) {
     if (BaseAddress && mi_is_in_heap_region(BaseAddress)) {
         mi_free(BaseAddress);
+        if constexpr (Count) g_rtl_mi_frees.fetch_add(1, std::memory_order_relaxed);
         return TRUE;
     }
     return g_orig_rtl_free_heap(hHeap, flags, BaseAddress);
@@ -285,16 +287,17 @@ bool InitSlabAllocator(const SlabBinding& binding, const char* log_path) {
     }
 
     // Pin DLL permanently before activating ntdll shields so FreeLibrary can never unmap them.
+    const auto rtl_free = binding.diagnostics ? &DetourRtlFreeHeap<true> : &DetourRtlFreeHeap<false>;
     HMODULE hPin = nullptr;
     GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-                       reinterpret_cast<LPCSTR>(&DetourRtlFreeHeap), &hPin);
+                       reinterpret_cast<LPCSTR>(rtl_free), &hPin);
 
     perf_hook::PatchTransaction txn(false);
     bool n0 = false, n1 = false, n2 = false;
     bool ok = true;
     ok = ok && perf_hook::InstallInlineVerified("ntdll!RtlFreeHeap",
         reinterpret_cast<uintptr_t>(pRtlFree), 0u, true,
-        reinterpret_cast<void*>(&DetourRtlFreeHeap),
+        reinterpret_cast<void*>(rtl_free),
         reinterpret_cast<void**>(&g_orig_rtl_free_heap), &n0, true);
     ok = ok && perf_hook::InstallInlineVerified("ntdll!RtlReAllocateHeap",
         reinterpret_cast<uintptr_t>(pRtlReAlloc), 0u, true,
@@ -354,7 +357,8 @@ bool InitSlabAllocatorAutoIat(uintptr_t host_base,
                               const char* log_tag,
                               const char* log_path,
                               size_t max_alloc_bytes,
-                              bool allow_under_wine) {
+                              bool allow_under_wine,
+                              bool diagnostics) {
     if (!host_base) {
         host_base = reinterpret_cast<uintptr_t>(GetModuleHandleA(nullptr));
     }
@@ -385,6 +389,7 @@ bool InitSlabAllocatorAutoIat(uintptr_t host_base,
     b.rva_iat_heap_size    = resolve_heap_rva("HeapSize");
     b.max_alloc_bytes      = max_alloc_bytes;
     b.allow_under_wine     = allow_under_wine;
+    b.diagnostics          = diagnostics;
     if (!b.rva_iat_heap_alloc || !b.rva_iat_heap_free ||
         !b.rva_iat_heap_realloc || !b.rva_iat_heap_size) {
         AppendLog(log_path, "[mimalloc] AutoIat failed to resolve KERNEL32 Heap* IAT slots");
@@ -401,15 +406,21 @@ SlabStats GetSlabStats() {
     SlabStats s{};
     s.active = g_initialized.load(std::memory_order_acquire);
     s.passthrough_allocs = g_passthrough_allocs.load(std::memory_order_relaxed);
-    s.cross_dll_frees = g_cross_dll_frees.load(std::memory_order_relaxed);
-    s.shielded_dlls = g_shielded_hooks;
     if (s.active) {
+        s.shielded_dlls = g_shielded_hooks;
+        if (g_binding.diagnostics) s.rtl_mi_frees = g_rtl_mi_frees.load(std::memory_order_relaxed);
         size_t elapsed = 0, user_ms = 0, sys_ms = 0, cur_rss = 0, peak_rss = 0, cur_commit = 0, peak_commit = 0, pf = 0;
         mi_process_info(&elapsed, &user_ms, &sys_ms, &cur_rss, &peak_rss, &cur_commit, &peak_commit, &pf);
         s.current_commit_mb = cur_commit / (1024ULL * 1024ULL);
         s.peak_commit_mb = peak_commit / (1024ULL * 1024ULL);
     }
     return s;
+}
+
+const char* FormatFreeDiagnostics(const SlabStats& stats, char (&buf)[64]) {
+    if (!stats.rtl_mi_frees) return "cross_dll=N/A rtl_mi_frees=N/A";
+    sprintf_s(buf, "cross_dll=N/A rtl_mi_frees=%llu", static_cast<unsigned long long>(*stats.rtl_mi_frees));
+    return buf;
 }
 
 bool InitSlabArenaForTest() {

@@ -8,8 +8,27 @@
 
 #include <atomic>
 #include <cstring>
+#include <cwchar>
 
 namespace eng::startup {
+
+void ModuleDirectory(void* module, char* out, size_t out_sz) {
+    char path[MAX_PATH]{};
+    GetModuleFileNameA(static_cast<HMODULE>(module), path, MAX_PATH);
+    char* slash = strrchr(path, '\\');
+    if (slash) *(slash + 1) = '\0';
+    else path[0] = '\0';
+    strncpy_s(out, out_sz, path, _TRUNCATE);
+}
+
+void ModuleDirectory(void* module, wchar_t* out, size_t out_sz) {
+    wchar_t path[4096]{};
+    GetModuleFileNameW(static_cast<HMODULE>(module), path, 4096);
+    wchar_t* slash = wcsrchr(path, L'\\');
+    if (slash) *(slash + 1) = L'\0';
+    else path[0] = L'\0';
+    wcsncpy_s(out, out_sz, path, _TRUNCATE);
+}
 
 namespace {
 

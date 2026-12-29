@@ -1,6 +1,7 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 
 namespace eng::slab {
 
@@ -10,7 +11,7 @@ struct SlabStats {
     uint64_t realloc_hits;
     uint64_t size_hits;
     uint64_t passthrough_allocs;
-    uint64_t cross_dll_frees;
+    std::optional<uint64_t> rtl_mi_frees;
     uint64_t shielded_dlls;
     uint64_t current_commit_mb;
     uint64_t peak_commit_mb;
@@ -28,6 +29,7 @@ struct SlabBinding {
     uintptr_t   rva_iat_heap_size    = 0;
     size_t      max_alloc_bytes      = 0;
     bool        allow_under_wine     = false;
+    bool        diagnostics          = false;
 };
 
 bool InitSlabAllocator(const SlabBinding& binding, const char* log_path);
@@ -37,11 +39,13 @@ bool InitSlabAllocatorAutoIat(uintptr_t host_base,
                               const char* log_tag,
                               const char* log_path,
                               size_t max_alloc_bytes = 0,
-                              bool allow_under_wine = false);
+                              bool allow_under_wine = false,
+                              bool diagnostics = false);
 
 void ShutdownSlabAllocator();
 
 SlabStats GetSlabStats();
+const char* FormatFreeDiagnostics(const SlabStats& stats, char (&buf)[64]);
 
 bool InitSlabArenaForTest();
 void* TestSlabAlloc(size_t bytes, bool zero_mem);

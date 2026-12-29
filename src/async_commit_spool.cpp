@@ -7,6 +7,8 @@
 #include "os_tune.h"
 
 #include <utility>
+#include <iterator>
+#include <new>
 
 namespace eng::save {
 
@@ -44,6 +46,11 @@ void WINAPI DetourExitProcessFlushBarrier(UINT exit_code) {
 }
 
 std::atomic<uint64_t> g_commit_temp_seq{0u};
+
+DWORD LastIoError() noexcept {
+    const DWORD err = GetLastError();
+    return err ? err : ERROR_WRITE_FAULT;
+}
 
 class ScopedSrwExclusive {
 public:
@@ -149,7 +156,7 @@ std::wstring NormalizeWindowsPath(const std::wstring& raw) {
     }
 
     const bool is_abs = IsAbsoluteWindowsPath(norm);
-    if (!is_abs || norm.size() >= 200u) {
+    {
         DWORD need = GetFullPathNameW(norm.c_str(), 0u, nullptr, nullptr);
         if (need > 0u) {
             std::wstring full(static_cast<size_t>(need), L'\0');
@@ -248,22 +255,23 @@ bool AtomicMoveReplace(const std::wstring& tmp_path, const std::wstring& target_
     return false;
 }
 
-bool AtomicCommitFile(
+DWORD AtomicCommitFile(
     const std::wstring&         target_path,
     const std::wstring&         tmp_path,
     const std::vector<uint8_t>* transformed_buf,
     const ShardedSavePayload&   payload,
-    uint64_t&                   out_written) noexcept
+    uint64_t&                   out_written,
+    bool&                       recoverable) noexcept
 {
     out_written = 0u;
     HANDLE hFile = CreateFileWithRetry(
         tmp_path.c_str(),
         GENERIC_WRITE,
         0u,
-        CREATE_ALWAYS,
+        CREATE_NEW,
         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_SEQUENTIAL_SCAN);
     if (hFile == INVALID_HANDLE_VALUE) {
-        return false;
+        return LastIoError();
     }
 
     bool write_ok = true;
@@ -277,30 +285,22 @@ bool AtomicCommitFile(
         });
     }
 
-    if (write_ok) {
-        if (!FlushFileBuffers(hFile)) {
-            write_ok = false;
-        }
-    }
-
-    if (!CloseHandle(hFile)) {
-        write_ok = false;
-    }
-    hFile = INVALID_HANDLE_VALUE;
-
-    if (!write_ok) {
+    DWORD error = (write_ok && FlushFileBuffers(hFile)) ? ERROR_SUCCESS : LastIoError();
+    if (!CloseHandle(hFile) && !error) error = LastIoError();
+    if (error) {
         DeleteFileWithRetry(tmp_path.c_str());
         out_written = 0u;
-        return false;
+        return error;
     }
 
     if (!AtomicMoveReplace(tmp_path, target_path)) {
-        DeleteFileWithRetry(tmp_path.c_str());
+        error = LastIoError();
+        recoverable = true;
         out_written = 0u;
-        return false;
+        return error;
     }
 
-    return true;
+    return ERROR_SUCCESS;
 }
 
 }
@@ -317,6 +317,10 @@ AsyncCommitSpool::AsyncCommitSpool(size_t max_queue_depth) noexcept
 AsyncCommitSpool::~AsyncCommitSpool() {
     UnregisterFromProcessExitFlush();
     shutdown(eng::os::IsDllShutdownInProgress());
+}
+
+std::wstring AsyncCommitSpool::NormalizeTargetPath(const std::wstring& path) {
+    return NormalizeWindowsPath(path);
 }
 
 unsigned long __stdcall AsyncCommitSpool::WorkerThreadEntry(void* param) {
@@ -347,7 +351,7 @@ bool AsyncCommitSpool::EnsureWorkerStartedLocked() {
     return true;
 }
 
-AsyncCommitSpool::CommitOutcome AsyncCommitSpool::ExecuteCommit(const SaveCommitRequest& req) {
+AsyncCommitSpool::CommitOutcome AsyncCommitSpool::ExecuteCommit(const SaveCommitRequest& req) noexcept try {
     CommitOutcome out{};
     out.raw_bytes = static_cast<uint64_t>(req.payload.total_bytes());
 
@@ -367,7 +371,7 @@ AsyncCommitSpool::CommitOutcome AsyncCommitSpool::ExecuteCommit(const SaveCommit
     }
 
     if (!transform_ok) {
-        out.ok = false;
+        out.error = ERROR_INVALID_DATA;
         return out;
     }
 
@@ -375,22 +379,29 @@ AsyncCommitSpool::CommitOutcome AsyncCommitSpool::ExecuteCommit(const SaveCommit
         out.written_bytes = transformed_ptr
             ? static_cast<uint64_t>(transformed_ptr->size())
             : out.raw_bytes;
-        out.ok = true;
         return out;
     }
 
     const uint64_t t_disk0 = detail::QueryMonotonicMicros();
-    const std::wstring norm_target = NormalizeWindowsPath(req.target_path);
+    const std::wstring& norm_target = req.target_path;
     const uint64_t seq = g_commit_temp_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
     const DWORD pid = GetCurrentProcessId();
-    const std::wstring tmp_path = NormalizeWindowsPath(
-        norm_target + L"." + std::to_wstring(pid) + L"." + std::to_wstring(seq) + L".tmp_commit");
+    std::wstring tmp_path = norm_target + L"." + std::to_wstring(pid) + L"." +
+        std::to_wstring(GetTickCount64()) + L"." + std::to_wstring(seq) + L".tmp_commit";
 
     uint64_t written = 0u;
-    const bool disk_ok = AtomicCommitFile(norm_target, tmp_path, transformed_ptr, req.payload, written);
+    bool recoverable = false;
+    out.error = AtomicCommitFile(norm_target, tmp_path, transformed_ptr, req.payload, written, recoverable);
+    if (recoverable) {
+        if (req.keep_recovery_file) out.recovery_path = std::move(tmp_path);
+        else DeleteFileWithRetry(tmp_path.c_str());
+    }
     out.disk_commit_us = SafeDeltaUs(detail::QueryMonotonicMicros(), t_disk0);
     out.written_bytes  = written;
-    out.ok             = disk_ok;
+    return out;
+} catch (...) {
+    CommitOutcome out{};
+    out.error = ERROR_NOT_ENOUGH_MEMORY;
     return out;
 }
 
@@ -418,209 +429,167 @@ void AsyncCommitSpool::WorkerLoop() {
     auto* srw      = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     auto* cv_work  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_work_storage_);
     auto* cv_space = reinterpret_cast<CONDITION_VARIABLE*>(&cv_space_storage_);
-    auto* cv_idle  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
-
     for (;;) {
-        SaveCommitRequest req{};
-        {
-            ScopedSrwExclusive lk(srw);
-            while (queue_.empty() && !stop_worker_ && !terminating_.load(std::memory_order_acquire)) {
-                SleepConditionVariableSRW(cv_work, srw, INFINITE, 0u);
+        ScopedSrwExclusive lk(srw);
+        for (;;) {
+            if (stop_worker_ || terminating_.load(std::memory_order_acquire)) return;
+            auto job = commits_.begin();
+            for (; job != commits_.end(); ++job) {
+                if (!job->executing_tid && job->request.mode == SaveCommitMode::AsyncBackground &&
+                    !HasEarlierCommit(job, job->request.target_path)) break;
             }
-            if (queue_.empty()) {
+            if (job != commits_.end()) {
+                job->executing_tid = GetCurrentThreadId();
+                --queued_jobs_;
+                WakeConditionVariable(cv_space);
+                lk.unlock();
+                eng::fpu::EnsureDeterministicMxcsr();
+                RunCommit(job);
                 break;
             }
-            req = std::move(queue_.front());
-            queue_.pop_front();
-            WakeConditionVariable(cv_space);
-        }
-
-        eng::fpu::EnsureDeterministicMxcsr();
-        const CommitOutcome outcome = ExecuteCommit(req);
-
-        if (req.on_complete) {
-            try {
-                req.on_complete(outcome.ok, outcome.written_bytes);
-            } catch (...) {
-            }
-        }
-
-        {
-            ScopedSrwExclusive lk(srw);
-            if (outcome.ok) {
-                ++stats_.jobs_completed;
-            } else {
-                ++stats_.jobs_failed;
-            }
-            stats_.last_compress_us    = outcome.compress_us;
-            stats_.last_disk_commit_us = outcome.disk_commit_us;
-            stats_.last_raw_bytes      = outcome.raw_bytes;
-            stats_.last_written_bytes  = outcome.written_bytes;
-
-            if (pending_jobs_ > 0u) {
-                --pending_jobs_;
-            }
-            stats_.pending_jobs = pending_jobs_;
-
-            if (pending_jobs_ == 0u) {
-                WakeAllConditionVariable(cv_idle);
-            }
+            SleepConditionVariableSRW(cv_work, srw, INFINITE, 0u);
         }
     }
 }
 
-bool AsyncCommitSpool::submit(SaveCommitRequest req) {
+bool AsyncCommitSpool::IsCommitThreadLocked() const noexcept {
+    const uint32_t tid = GetCurrentThreadId();
+    if (tid == worker_tid_.load(std::memory_order_acquire)) return true;
+    for (const auto& job : commits_) {
+        if (job.executing_tid == tid) return true;
+    }
+    return false;
+}
+
+bool AsyncCommitSpool::HasEarlierCommit(CommitList::iterator until, const std::wstring& path) const noexcept {
+    if (path.empty()) return false;
+    for (auto it = commits_.begin(); it != until; ++it) {
+        if (it->path_released) continue;
+        if (CompareStringOrdinal(it->request.target_path.c_str(), -1, path.c_str(), -1, TRUE) == CSTR_EQUAL)
+            return true;
+    }
+    return false;
+}
+
+bool AsyncCommitSpool::RunCommit(CommitList::iterator job, ShardedSavePayload* retry_payload) noexcept {
+    const auto& req = job->request;
+    const bool sync = req.mode == SaveCommitMode::SyncDirect;
+    const CommitOutcome outcome = ExecuteCommit(req);
+    const bool ok = outcome.error == ERROR_SUCCESS;
+    if (req.on_result) {
+        req.on_result(req.result_context, {job->sequence, outcome.error, sync,
+                                          req.target_path, outcome.recovery_path});
+    }
+
+    auto* srw = reinterpret_cast<SRWLOCK*>(&srw_storage_);
+    auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
+    SaveCommitRequest done{};
+    {
+        ScopedSrwExclusive lk(srw);
+        if (ok) {
+            ++stats_.jobs_completed;
+        } else {
+            ++stats_.jobs_failed;
+            stats_.last_failure_id = job->sequence;
+            stats_.last_error = outcome.error;
+        }
+        stats_.last_compress_us    = outcome.compress_us;
+        stats_.last_disk_commit_us = outcome.disk_commit_us;
+        stats_.last_raw_bytes      = outcome.raw_bytes;
+        stats_.last_written_bytes  = outcome.written_bytes;
+        done = std::move(job->request);
+        job->path_released = true;
+        WakeAllConditionVariable(cv_idle);
+        if (queued_jobs_) WakeConditionVariable(reinterpret_cast<CONDITION_VARIABLE*>(&cv_work_storage_));
+    }
+    if (!ok && retry_payload) *retry_payload = std::move(done.payload);
+    if (done.on_complete) {
+        try { done.on_complete(ok, outcome.written_bytes); } catch (...) {}
+    }
+    done.on_complete = nullptr;
+    done.transform_fn = nullptr;
+    {
+        ScopedSrwExclusive lk(srw);
+        commits_.erase(job);
+        if (sync) --active_sync_commits_;
+        else --pending_jobs_;
+        stats_.pending_jobs = pending_jobs_;
+        if (!pending_jobs_ && !active_sync_commits_) WakeAllConditionVariable(cv_idle);
+    }
+    return ok;
+}
+
+bool AsyncCommitSpool::submit(SaveCommitRequest req, ShardedSavePayload* retry_payload) {
     const uint64_t t0 = detail::QueryMonotonicMicros();
     auto* srw      = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     auto* cv_work  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_work_storage_);
     auto* cv_space = reinterpret_cast<CONDITION_VARIABLE*>(&cv_space_storage_);
-
-    const uint32_t cur_tid   = static_cast<uint32_t>(GetCurrentThreadId());
-    const bool     on_worker = (cur_tid == worker_tid_.load(std::memory_order_acquire));
-
-    if (req.mode == SaveCommitMode::SyncDirect) {
-        if (terminating_.load(std::memory_order_acquire)) {
-            if (req.on_complete) {
-                try {
-                    req.on_complete(false, 0u);
-                } catch (...) {
-                }
-            }
-            return false;
-        }
-        auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
-        {
-            ScopedSrwExclusive lk(srw);
-            if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
-                lk.unlock();
-                if (req.on_complete) {
-                    try {
-                        req.on_complete(false, 0u);
-                    } catch (...) {
-                    }
-                }
-                return false;
-            }
-            if (!req.target_path.empty() && !on_worker) {
-                while (pending_jobs_ > 0u && accepting_ && !terminating_.load(std::memory_order_acquire)) {
-                    SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
-                }
-                if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
-                    lk.unlock();
-                    if (req.on_complete) {
-                        try {
-                            req.on_complete(false, 0u);
-                        } catch (...) {
-                        }
-                    }
-                    return false;
-                }
-            }
-            ++active_sync_commits_;
-        }
-
-        struct SyncCommitGuard {
-            SRWLOCK*            srw;
-            CONDITION_VARIABLE* cv_idle;
-            uint32_t*           active_sync;
-            std::atomic<bool>*  terminating;
-            bool                released = false;
-            ~SyncCommitGuard() noexcept {
-                if (!released && !terminating->load(std::memory_order_acquire)) {
-                    ScopedSrwExclusive lk(srw);
-                    if (*active_sync > 0u) {
-                        --(*active_sync);
-                    }
-                    if (*active_sync == 0u) {
-                        WakeAllConditionVariable(cv_idle);
-                    }
-                }
-            }
-        } sync_guard{srw, cv_idle, &active_sync_commits_, &terminating_};
-
-        const CommitOutcome outcome = ExecuteCommit(req);
+    auto* cv_idle  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
+    auto reject = [&]() noexcept {
+        if (retry_payload) *retry_payload = std::move(req.payload);
         if (req.on_complete) {
-            try {
-                req.on_complete(outcome.ok, outcome.written_bytes);
-            } catch (...) {
-            }
-        }
-        if (!terminating_.load(std::memory_order_acquire)) {
-            ScopedSrwExclusive lk(srw);
-            ++stats_.jobs_submitted;
-            if (outcome.ok) {
-                ++stats_.jobs_completed;
-            } else {
-                ++stats_.jobs_failed;
-            }
-            stats_.last_handoff_us     = 0u;
-            stats_.last_compress_us    = outcome.compress_us;
-            stats_.last_disk_commit_us = outcome.disk_commit_us;
-            stats_.last_raw_bytes      = outcome.raw_bytes;
-            stats_.last_written_bytes  = outcome.written_bytes;
-            if (active_sync_commits_ > 0u) {
-                --active_sync_commits_;
-            }
-            sync_guard.released = true;
-            if (active_sync_commits_ == 0u) {
-                WakeAllConditionVariable(cv_idle);
-            }
-        } else {
-            sync_guard.released = true;
-        }
-        return outcome.ok;
-    }
-
-    ScopedSrwExclusive lk(srw);
-    if (on_worker && accepting_ && !terminating_.load(std::memory_order_acquire) &&
-        queue_.size() >= max_queue_depth_) {
-        ++stats_.jobs_submitted;
-        ++stats_.jobs_failed;
-        lk.unlock();
-        if (req.on_complete) {
-            try {
-                req.on_complete(false, 0u);
-            } catch (...) {
-            }
+            try { req.on_complete(false, 0u); } catch (...) {}
         }
         return false;
-    }
+    };
 
-    while (accepting_ && !terminating_.load(std::memory_order_acquire) &&
-           queue_.size() >= max_queue_depth_) {
-        SleepConditionVariableSRW(cv_space, srw, INFINITE, 0u);
+    if (terminating_.load(std::memory_order_acquire)) return reject();
+    try {
+        if (!req.target_path.empty()) req.target_path = NormalizeWindowsPath(req.target_path);
+    } catch (...) {
+        return reject();
     }
-
+    ScopedSrwExclusive lk(srw);
+    if (req.mode == SaveCommitMode::AsyncBackground) {
+        while (queued_jobs_ >= max_queue_depth_ && accepting_ && !terminating_.load(std::memory_order_acquire)) {
+            if (IsCommitThreadLocked()) {
+                lk.unlock();
+                return reject();
+            }
+            SleepConditionVariableSRW(cv_space, srw, INFINITE, 0u);
+        }
+    }
     if (!accepting_ || terminating_.load(std::memory_order_acquire)) {
         lk.unlock();
-        if (req.on_complete) {
-            try {
-                req.on_complete(false, 0u);
-            } catch (...) {
-            }
-        }
-        return false;
+        return reject();
     }
-
-    if (!EnsureWorkerStartedLocked()) {
-        ++stats_.jobs_submitted;
-        ++stats_.jobs_failed;
+    if (req.mode == SaveCommitMode::AsyncBackground && !EnsureWorkerStartedLocked()) {
+        if (!req.sync_if_worker_unavailable) {
+            lk.unlock();
+            return reject();
+        }
+        req.mode = SaveCommitMode::SyncDirect;
+    }
+    const bool sync = req.mode == SaveCommitMode::SyncDirect;
+    if (sync && IsCommitThreadLocked() && HasEarlierCommit(commits_.end(), req.target_path)) {
         lk.unlock();
-        if (req.on_complete) {
-            try {
-                req.on_complete(false, 0u);
-            } catch (...) {
-            }
+        return reject();
+    }
+    try {
+        commits_.emplace_back();
+    } catch (...) {
+        lk.unlock();
+        return reject();
+    }
+    auto job = std::prev(commits_.end());
+    job->sequence = ++sequence_;
+    job->request = std::move(req);
+    ++stats_.jobs_submitted;
+    if (sync) {
+        ++active_sync_commits_;
+        stats_.last_handoff_us = 0u;
+        while (HasEarlierCommit(job, job->request.target_path)) {
+            SleepConditionVariableSRW(cv_idle, srw, INFINITE, 0u);
         }
-        return false;
+        job->executing_tid = GetCurrentThreadId();
+        lk.unlock();
+        return RunCommit(job, retry_payload);
     }
 
-    queue_.push_back(std::move(req));
-    ++stats_.jobs_submitted;
+    ++queued_jobs_;
     ++pending_jobs_;
-    stats_.pending_jobs    = pending_jobs_;
+    stats_.pending_jobs = pending_jobs_;
     stats_.last_handoff_us = SafeDeltaUs(detail::QueryMonotonicMicros(), t0);
-
     WakeConditionVariable(cv_work);
     return true;
 }
@@ -631,14 +600,12 @@ void AsyncCommitSpool::barrier_flush() {
 
 bool AsyncCommitSpool::barrier_flush_timeout(uint32_t timeout_ms) noexcept {
     if (terminating_.load(std::memory_order_acquire)) return false;
-    if (static_cast<uint32_t>(GetCurrentThreadId()) == worker_tid_.load(std::memory_order_acquire)) {
-        return true;
-    }
 
     auto* srw     = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     auto* cv_idle = reinterpret_cast<CONDITION_VARIABLE*>(&cv_idle_storage_);
 
     ScopedSrwExclusive lk(srw);
+    if (IsCommitThreadLocked()) return false;
     if (pending_jobs_ == 0u && active_sync_commits_ == 0u) {
         return true;
     }
@@ -860,9 +827,6 @@ void AsyncCommitSpool::shutdown(bool process_terminating) {
         return;
     }
     if (terminating_.load(std::memory_order_acquire)) return;
-    if (static_cast<uint32_t>(GetCurrentThreadId()) == worker_tid_.load(std::memory_order_acquire)) {
-        return;
-    }
 
     auto* srw      = reinterpret_cast<SRWLOCK*>(&srw_storage_);
     auto* cv_work  = reinterpret_cast<CONDITION_VARIABLE*>(&cv_work_storage_);
@@ -872,6 +836,7 @@ void AsyncCommitSpool::shutdown(bool process_terminating) {
     HANDLE hWorker = nullptr;
     {
         ScopedSrwExclusive lk(srw);
+        if (IsCommitThreadLocked()) return;
         accepting_ = false;
         WakeAllConditionVariable(cv_space);
         WakeAllConditionVariable(cv_idle);

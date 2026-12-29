@@ -65,3 +65,18 @@ target_include_directories(engine_core
     PRIVATE "${SIG_ENGINE_DIR}/src" "${CMAKE_BINARY_DIR}/zlib-ng" "${THIRD_PARTY_DIR}/libdeflate"
 )
 target_link_libraries(engine_core PRIVATE sig_engine mimalloc_static zlibstatic libdeflate_static advapi32 psapi)
+
+if(PROJECT_IS_TOP_LEVEL)
+    include(CTest)
+    if(BUILD_TESTING)
+        add_executable(test_config_ini tests/test_config_ini.cpp)
+        target_link_libraries(test_config_ini PRIVATE engine_core)
+        add_test(NAME config_ini COMMAND test_config_ini)
+        set_tests_properties(config_ini PROPERTIES TIMEOUT 90)
+
+        add_executable(test_text_codec tests/test_text_codec.cpp)
+        target_link_libraries(test_text_codec PRIVATE engine_core)
+        add_test(NAME text_codec COMMAND test_text_codec)
+        set_tests_properties(text_codec PROPERTIES TIMEOUT 90)
+    endif()
+endif()

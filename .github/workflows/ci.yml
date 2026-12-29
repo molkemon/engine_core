@@ -39,3 +39,6 @@ jobs:
         run: |
           cmake -S engine_core -B build -A x64 -DSIG_ENGINE_DIR="$PWD/sig_engine" -DTHIRD_PARTY_DIR="$PWD/eu4_deps/src/third_party"
           cmake --build build --config Release -- /m
+
+      - name: Run config_ini regression
+        run: ctest --test-dir build -C Release --output-on-failure --no-tests=error

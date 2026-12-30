@@ -4,6 +4,22 @@
 #include "loader_core.h"
 
 extern "C" {
+#pragma function(memcpy, memset)
+#pragma optimize("", off)
+void* __cdecl memcpy(void* dst, const void* src, size_t n) {
+    auto* d = static_cast<unsigned char*>(dst);
+    const auto* s = static_cast<const unsigned char*>(src);
+    for (size_t i = 0; i < n; ++i) d[i] = s[i];
+    return dst;
+}
+void* __cdecl memset(void* dst, int v, size_t n) {
+    auto* d = static_cast<unsigned char*>(dst);
+    const auto b = static_cast<unsigned char>(v);
+    for (size_t i = 0; i < n; ++i) d[i] = b;
+    return dst;
+}
+#pragma optimize("", on)
+
 FARPROC g_orig_GetFileVersionInfoA        = nullptr;
 FARPROC g_orig_GetFileVersionInfoByHandle = nullptr;
 FARPROC g_orig_GetFileVersionInfoExA      = nullptr;
@@ -56,23 +72,21 @@ bool InitSystemVersion(HMODULE self_mod) {
 
 }
 
-BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
+extern "C" BOOL WINAPI DllMain(HINSTANCE hinstDLL, DWORD fdwReason, LPVOID lpvReserved) {
     (void)lpvReserved;
     if (fdwReason == DLL_PROCESS_ATTACH) {
         DisableThreadLibraryCalls(hinstDLL);
-        // Pin proxy DLL for process lifetime so exported version.dll thunks can never be unmapped.
         HMODULE hPinnedSelf = nullptr;
         GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
                            reinterpret_cast<LPCWSTR>(&DllMain), &hPinnedSelf);
         if (!InitSystemVersion(hinstDLL)) return FALSE;
 
-        wchar_t exe_dir[eng::loader::kPathBufLen] = {};
-        if (!g_plugins_loaded && eng::loader::MatchTargetProcess(ENG_PROXY_TARGET_EXE, exe_dir, eng::loader::kPathBufLen)) {
+        eng::loader::HeapBuf<wchar_t> exe_dir(eng::loader::kPathBufLen);
+        if (!g_plugins_loaded && exe_dir &&
+            eng::loader::MatchTargetProcess(ENG_PROXY_TARGET_EXE, exe_dir.get(), eng::loader::kPathBufLen)) {
             g_plugins_loaded = true;
-            eng::loader::LoadPluginsFromSubdir(exe_dir, ENG_PROXY_PLUGIN_SUBDIR, L"version.dll");
+            eng::loader::LoadPluginsFromSubdir(exe_dir.get(), ENG_PROXY_PLUGIN_SUBDIR, L"version.dll");
         }
-    } else if (fdwReason == DLL_PROCESS_DETACH) {
-        // Intentionally never FreeLibrary(g_sys_version): exported thunks may still be called during shutdown.
     }
     return TRUE;
 }

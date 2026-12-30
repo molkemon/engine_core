@@ -82,11 +82,19 @@ private:
         int32_t       num_total = 1;
     };
 
+    static constexpr uint64_t kTicketClosed  = 0x80000000ULL;  // nobody may sign on any more
+    static constexpr uint64_t kTicketWaiting = 0x40000000ULL;  // the caller sleeps on the ticket: the last one wakes it
+    static constexpr uint64_t kTicketWorkers = 0x0000FFFFULL;
+
+    struct ScopedJobGuard;
+
     struct alignas(128) SharedState {
         alignas(128) Job job{};
         alignas(128) std::atomic<int32_t>  next_idx{0};
         alignas(128) std::atomic<uint32_t> job_gen{0};
-        alignas(128) std::atomic<uint32_t> done_cnt{0};
+        // Who works on the current job: generation in the high half; in the low half kTicketClosed, kTicketWaiting and the
+        // number of workers that signed on. The caller waits for those only, never for one that is still asleep.
+        alignas(128) std::atomic<uint64_t> ticket{kTicketClosed};
         alignas(128) std::atomic<int32_t>  cancel_flag{0};
         alignas(128) std::atomic<uint32_t> shutdown_flag{0};
         alignas(128) std::atomic<uint32_t> parked_cnt{0};
@@ -99,6 +107,9 @@ private:
     void ExecuteRange(const Job& j, int32_t rel_lo, int32_t rel_hi);
     void WakeAllWorkers();
     void ParkWorkerUntilGenChanges(uint32_t last_gen);
+    bool SignOn(uint32_t gen) noexcept;
+    void SignOff() noexcept;
+    void CloseJobAndWait() noexcept;
     void FreeAuxBuffers() noexcept;
     DispatchResult DispatchImpl(const Job& job, uint32_t inline_threshold);
 

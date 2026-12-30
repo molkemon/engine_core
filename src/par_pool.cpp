@@ -120,61 +120,6 @@ struct ScopedWorkerIdxGuard {
     ScopedWorkerIdxGuard& operator=(const ScopedWorkerIdxGuard&) = delete;
 };
 
-struct ScopedParallelBarrierGuard {
-    std::atomic<int32_t>&  cancel_flag;
-    std::atomic<uint32_t>& done_cnt;
-    uint32_t               expected_workers;
-    uint64_t               tsc_per_us;
-    bool                   use_waitpkg;
-    bool                   completed_normally = false;
-
-    ScopedParallelBarrierGuard(std::atomic<int32_t>& cf,
-                               std::atomic<uint32_t>& dc,
-                               uint32_t w,
-                               uint64_t tpu,
-                               bool waitpkg) noexcept
-        : cancel_flag(cf),
-          done_cnt(dc),
-          expected_workers(w),
-          tsc_per_us(tpu),
-          use_waitpkg(waitpkg) {}
-
-    ~ScopedParallelBarrierGuard() noexcept {
-        if (!completed_normally) {
-            cancel_flag.store(1, std::memory_order_relaxed);
-        }
-        const uint64_t chunk_tsc = (tsc_per_us >= 500ULL) ? (10ULL * tsc_per_us) : 35000ULL;
-        uint32_t spin_iters = 0u;
-        while (done_cnt.load(std::memory_order_acquire) < expected_workers) {
-            if (spin_iters < 64u) {
-                ++spin_iters;
-                if (use_waitpkg) {
-                    _umonitor(reinterpret_cast<void*>(&done_cnt));
-                    if (done_cnt.load(std::memory_order_acquire) >= expected_workers) {
-                        break;
-                    }
-                    (void)_umwait(1u, __rdtsc() + chunk_tsc);
-                } else {
-                    _mm_pause();
-                    _mm_pause();
-                    _mm_pause();
-                    _mm_pause();
-                }
-            } else if (spin_iters < 128u) {
-                ++spin_iters;
-                SwitchToThread();
-            } else if (spin_iters < 192u) {
-                ++spin_iters;
-                Sleep(0);
-            } else {
-                Sleep(1);
-            }
-        }
-    }
-    ScopedParallelBarrierGuard(const ScopedParallelBarrierGuard&) = delete;
-    ScopedParallelBarrierGuard& operator=(const ScopedParallelBarrierGuard&) = delete;
-};
-
 static_assert(sizeof(SRWLOCK) == sizeof(void*), "SRWLOCK must be pointer-sized");
 static_assert(sizeof(CONDITION_VARIABLE) == sizeof(void*), "CONDITION_VARIABLE must be pointer-sized");
 static_assert(sizeof(std::atomic<int32_t>) == sizeof(int32_t), "atomic<int32_t> must be 4 bytes");
@@ -182,6 +127,22 @@ static_assert(sizeof(std::atomic<uint32_t>) == sizeof(uint32_t), "atomic<uint32_
 static_assert(sizeof(std::atomic<uint64_t>) == sizeof(uint64_t), "atomic<uint64_t> must be 8 bytes");
 
 }
+
+// Closes the job and waits for its workers on every way out of DispatchImpl, also when an item of the caller throws.
+struct DeterministicPool::ScopedJobGuard {
+    DeterministicPool& pool;
+    bool               completed_normally = false;
+
+    explicit ScopedJobGuard(DeterministicPool& p) noexcept : pool(p) {}
+    ~ScopedJobGuard() noexcept {
+        if (!completed_normally) {
+            pool.state_.cancel_flag.store(1, std::memory_order_relaxed);
+        }
+        pool.CloseJobAndWait();
+    }
+    ScopedJobGuard(const ScopedJobGuard&) = delete;
+    ScopedJobGuard& operator=(const ScopedJobGuard&) = delete;
+};
 
 DeterministicPool::~DeterministicPool() {
     if (eng::os::IsDllShutdownInProgress()) {
@@ -257,6 +218,63 @@ void DeterministicPool::ParkWorkerUntilGenChanges(uint32_t last_gen) {
         ReleaseSRWLockExclusive(srw);
     }
     state_.parked_cnt.fetch_sub(1u, std::memory_order_relaxed);
+}
+
+// A worker may touch job and range_deques_ only between SignOn and SignOff: the caller writes them again as soon as the
+// ticket is closed and nobody is signed on.
+bool DeterministicPool::SignOn(uint32_t gen) noexcept {
+    uint64_t t = state_.ticket.load(std::memory_order_acquire);
+    while (static_cast<uint32_t>(t >> 32) == gen && (t & kTicketClosed) == 0ULL) {
+        if (state_.ticket.compare_exchange_weak(t, t + 1ULL, std::memory_order_acq_rel, std::memory_order_acquire)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+void DeterministicPool::SignOff() noexcept {
+    const uint64_t before = state_.ticket.fetch_sub(1ULL, std::memory_order_acq_rel);
+    if ((before & kTicketWorkers) == 1ULL && (before & kTicketWaiting) != 0ULL) {
+        g_pWakeByAddressAll(reinterpret_cast<void*>(&state_.ticket));
+    }
+}
+
+// Called when the caller finds no more items. A range in the middle of being stolen belongs to a worker that is signed on.
+void DeterministicPool::CloseJobAndWait() noexcept {
+    uint64_t t = state_.ticket.fetch_or(kTicketClosed, std::memory_order_acq_rel) | kTicketClosed;
+    const uint64_t chunk_tsc = (tsc_per_us_ >= 500ULL) ? (10ULL * tsc_per_us_) : 35000ULL;
+    for (uint32_t spin_iters = 0u; (t & kTicketWorkers) != 0ULL;
+         t = state_.ticket.load(std::memory_order_acquire)) {
+        if (spin_iters < 64u) {
+            ++spin_iters;
+            if (use_waitpkg_) {
+                _umonitor(reinterpret_cast<void*>(&state_.ticket));
+                if ((state_.ticket.load(std::memory_order_acquire) & kTicketWorkers) == 0ULL) {
+                    break;
+                }
+                (void)_umwait(1u, __rdtsc() + chunk_tsc);
+            } else {
+                _mm_pause();
+                _mm_pause();
+                _mm_pause();
+                _mm_pause();
+            }
+        } else if (spin_iters < 128u) {
+            ++spin_iters;
+            SwitchToThread();
+        } else if (use_wait_on_addr_) {
+            // Not Sleep(1): that is a whole millisecond or more, for a worker that needs some microseconds more.
+            t = state_.ticket.fetch_or(kTicketWaiting, std::memory_order_acq_rel) | kTicketWaiting;
+            if ((t & kTicketWorkers) != 0ULL) {
+                g_pWaitOnAddress(reinterpret_cast<volatile void*>(&state_.ticket), &t, sizeof(t), INFINITE);
+            }
+        } else if (spin_iters < 192u) {
+            ++spin_iters;
+            Sleep(0);
+        } else {
+            Sleep(1);
+        }
+    }
 }
 
 void DeterministicPool::ExecuteRange(const Job& j, int32_t rel_lo, int32_t rel_hi) {
@@ -419,13 +437,16 @@ void DeterministicPool::WorkerLoop(uint32_t worker_idx) {
         }
 
         last_gen = cur_gen;
+        if (!SignOn(cur_gen)) {
+            continue;  // came too late: the others have done it all
+        }
         eng::fpu::EnsureDeterministicMxcsr();
         try {
             RunDynamicSlice(worker_idx);
         } catch (...) {
             state_.cancel_flag.store(1, std::memory_order_relaxed);
         }
-        state_.done_cnt.fetch_add(1u, std::memory_order_release);
+        SignOff();
     }
     SetWorkerIdxTls(0u);
 }
@@ -472,7 +493,7 @@ void DeterministicPool::EnsureStarted() {
     }
 
     state_.job_gen.store(0u, std::memory_order_relaxed);
-    state_.done_cnt.store(0u, std::memory_order_relaxed);
+    state_.ticket.store(kTicketClosed, std::memory_order_relaxed);
     state_.cancel_flag.store(0, std::memory_order_relaxed);
     state_.shutdown_flag.store(0u, std::memory_order_relaxed);
     state_.parked_cnt.store(0u, std::memory_order_relaxed);
@@ -558,17 +579,17 @@ DispatchResult DeterministicPool::DispatchImpl(const Job& j_in, uint32_t inline_
 
         state_.next_idx.store(j_in.start, std::memory_order_relaxed);
         state_.cancel_flag.store(0, std::memory_order_relaxed);
-        state_.done_cnt.store(0u, std::memory_order_relaxed);
 
+        // The ticket first: who sees the new generation finds the job open. Release: whoever signs on sees job and ranges.
         const uint32_t next_gen = state_.job_gen.load(std::memory_order_relaxed) + 1u;
+        state_.ticket.store(static_cast<uint64_t>(next_gen) << 32, std::memory_order_release);
         state_.job_gen.store(next_gen, std::memory_order_seq_cst);
         WakeAllWorkers();
 
         eng::fpu::EnsureDeterministicMxcsr();
-        ScopedParallelBarrierGuard barrier_guard(
-            state_.cancel_flag, state_.done_cnt, W, tsc_per_us_, use_waitpkg_);
+        ScopedJobGuard job_guard(*this);
         RunDynamicSlice(0u);
-        barrier_guard.completed_normally = true;
+        job_guard.completed_normally = true;
     }
     return DispatchResult::Parallel;
 }
